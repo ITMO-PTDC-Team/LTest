@@ -13,6 +13,8 @@ set (SOURCE_FILES
         io.cpp
         epoll.cpp
         context/donor_tls.cpp
+        strategy_context.cpp
+        wmm_runtime.cpp
 )
 
 add_library(runtime SHARED ${SOURCE_FILES})

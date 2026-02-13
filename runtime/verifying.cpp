@@ -109,6 +109,7 @@ int RunStrategyRounds(const Opts& opts, Strategy& strategy,
   auto& state = strategy.GetSharedState();
   const std::uint64_t seed = opts.seed ? opts.seed : std::random_device{}();
   state.rng.seed(seed);
+  state.choice_rng.seed(seed);
   std::mt19937 c_seeds(seed);
   std::cout << "seed = " << seed << '\n';
 
@@ -124,6 +125,7 @@ int RunStrategyRounds(const Opts& opts, Strategy& strategy,
       return RunForkAttempt(request, c_seed, [&] {
         // Auxiliary attempts are reported by the parent. Their child-local
         // typed histories/checkers are discarded when the worker exits.
+        SetActiveStrategy(&strategy);
         strategy.StartNextRound(custom);
         run();
       });

@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD 20)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set(APPLY_CLANG_TOOL ON)
+set(APPLY_CLANG_TOOL OFF)
 option(LTEST_BUILD_TESTS "Build tests and fetch test-only dependencies" ON)
 
 set(CMAKE_CONFIGURATION_TYPES "Debug;Release;RelWithAssert" CACHE STRING "" FORCE)

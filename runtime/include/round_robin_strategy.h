@@ -8,6 +8,7 @@ namespace ltest {
 
 struct RoundRobinSharedState : StrategySharedState<RoundRobinSharedState> {
   size_t next_task = 0;
+  size_t next_candidate = 0;
 };
 
 template <typename TargetObj, StrategyTaskVerifier Verifier>
@@ -59,6 +60,13 @@ struct RoundRobinStrategy : PickStrategy<TargetObj, Verifier> {
       return cur;
     }
     return std::nullopt;
+  }
+
+  size_t ChooseCandidate(size_t candidates_count) override {
+    if (candidates_count == 0) {
+      return 0;
+    }
+    return this->GetSharedState().next_candidate++ % candidates_count;
   }
 
   size_t& next_task = this->GetSharedState().next_task;

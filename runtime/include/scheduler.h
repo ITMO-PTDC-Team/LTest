@@ -160,6 +160,12 @@ struct Strategy {
   virtual std::vector<std::string> GetDeadlockProgressMethods(
       std::string_view wait_method) const = 0;
 
+  virtual size_t ChooseCandidate(size_t candidates_count) {
+    if (candidates_count == 0) return 0;
+    std::uniform_int_distribution<size_t> dist(0, candidates_count - 1);
+    return dist(GetSharedState().choice_rng);
+  }
+
  protected:
   // For current round returns first task index in thread which is greater
   // than `round_schedule[thread]` or the same index if the task is not finished
@@ -178,6 +184,10 @@ struct Strategy {
       ltest::wmm::ExecutionGraph::GetInstance();
   bool allow_new_tasks_ = true;
 };
+
+// Active strategy context for wmm choice
+void SetActiveStrategy(Strategy* strategy);
+Strategy* GetActiveStrategy();
 
 template <typename TargetObj, StrategyTaskVerifier Verifier>
 struct BaseStrategyWithThreads : public Strategy, OSSimulator {

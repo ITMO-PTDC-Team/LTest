@@ -2,6 +2,7 @@
 
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Pass.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -56,7 +57,8 @@ struct YieldInserter {
     }
 
     for (auto &F : M) {
-      if (IsNonAtomic(F.getName(), index)) {
+      if (!F.isDeclaration() && F.getName() != "CoroYield" &&
+          IsNonAtomic(F.getName(), index)) {
         InsertYields(F, index);
       }
     }
@@ -141,6 +143,22 @@ struct YieldInserter {
 
     visited.insert(name);
 
+    // Rust bitcode has already passed through LLVM optimization. Scheduling
+    // can touch other threads' memory and allocate/free runtime state.
+    constexpr Attribute::AttrKind invalidated[] = {
+        Attribute::Memory,     Attribute::NoSync,       Attribute::NoFree,
+        Attribute::NoCallback, Attribute::Speculatable, Attribute::WillReturn,
+        Attribute::NoRecurse};
+    for (auto attr : invalidated) F.removeFnAttr(attr);
+    for (auto &B : F) {
+      for (auto &I : B) {
+        if (auto *call = dyn_cast<CallBase>(&I);
+            call && !isa<IntrinsicInst>(call)) {
+          for (auto attr : invalidated) call->removeFnAttr(attr);
+        }
+      }
+    }
+
     Builder Builder(&*F.begin());
     for (auto &B : F) {
       for (auto it = B.begin(); std::next(it) != B.end(); ++it) {
@@ -222,6 +240,10 @@ llvmGetPassPluginInfo() {
             PB.registerPipelineParsingCallback(
                 [](StringRef Name, ModulePassManager &mpm,
                    ArrayRef<PassBuilder::PipelineElement>) {
+                  if (Name == "ltest-yield") {
+                    mpm.addPass(YieldInsertPass());
+                    return true;
+                  }
                   if (Name == "mainreplacer") {
                     mpm.addPass(MainReplacerPass());
                     return true;

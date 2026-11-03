@@ -10,6 +10,7 @@
 #include <cassert>
 #include <cerrno>
 #include <cstring>
+#include <set>
 #include <unordered_map>
 #include <utility>
 
@@ -60,6 +61,7 @@ const ThreadName &InitialThreadName() {
 // Only target execution changes this child-local registry. Names belong
 // to logical threads, independently of their parked TLS donors.
 std::unordered_map<pthread_t, ThreadName> thread_names;
+std::set<pthread_t> detached_threads;
 
 ThreadName *FindThreadName(pthread_t thread) {
   if (!IsValidThreadHandle(thread)) return nullptr;
@@ -93,6 +95,7 @@ extern int pthread_create(pthread_t *__restrict __newthread,
 int pthread_join(pthread_t __th, void **__thread_return) {
   PTHREAD_MOCK_INIT_ROUTINE(pthread_join, __th, __thread_return)
   if (!IsValidThreadHandle(__th)) return ESRCH;
+  if (detached_threads.contains(__th)) return EINVAL;
   const uint64_t index = __th - 1;
   if (index == static_cast<uint64_t>(this_thread_id)) return EDEADLK;
   assert(!thread_info.has_value());
@@ -102,6 +105,12 @@ int pthread_join(pthread_t __th, void **__thread_return) {
     CoroYield();
   }
   return 0;
+}
+
+int pthread_detach(pthread_t thread) noexcept {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_detach, thread)
+  if (!IsValidThreadHandle(thread)) return ESRCH;
+  return detached_threads.insert(thread).second ? 0 : EINVAL;
 }
 
 extern void pthread_exit(void *__retval) __attribute__((__noreturn__)) {
@@ -132,6 +141,13 @@ extern void pthread_exit(void *__retval) __attribute__((__noreturn__)) {
 pthread_t pthread_self() noexcept {
   PTHREAD_MOCK_INIT_ROUTINE(pthread_self)
   return ThreadHandle(this_thread_id);
+}
+
+int pthread_getattr_np(pthread_t thread, pthread_attr_t *attr) noexcept {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_getattr_np, thread, attr)
+  if (!IsValidThreadHandle(thread)) return ESRCH;
+  // Native pthread attributes do not describe scheduled fiber stacks.
+  return ENOTSUP;
 }
 
 int pthread_getschedparam(pthread_t thread, int *policy,

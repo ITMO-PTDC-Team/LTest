@@ -4,7 +4,7 @@
 
 #include <atomic>
 
-#include "debugger.h"
+#include "../include/debugger.h"
 
 namespace ltest {
 

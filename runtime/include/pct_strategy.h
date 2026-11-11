@@ -132,7 +132,7 @@ struct PctStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
   }
 
   StrategyNextResult NextSchedule() override {
-    if (auto task = this->GetReplayTask()) return *task;
+    if (auto action = this->GetReplayAction()) return *action;
     while (priorities.size() < this->threads.size()) AddPriority();
     auto& round_schedule = this->round_schedule;
     auto& threads = this->threads;

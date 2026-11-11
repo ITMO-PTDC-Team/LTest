@@ -43,6 +43,15 @@ struct Writer {
     Fields(event.operation, event.kind, event.text);
   }
 
+  void Write(const ScheduleAction& action) {
+    const auto* expiration = std::get_if<ExpireWait>(&action);
+    Write(expiration != nullptr);
+    if (expiration)
+      Fields(expiration->operation, expiration->sequence);
+    else
+      Write(std::get<int>(action));
+  }
+
   template <class T>
   void Write(const std::vector<T>& values) {
     Write(values.size());
@@ -87,6 +96,20 @@ struct Reader {
 
   void Read(EventDescription& event) {
     Fields(event.operation, event.kind, event.text);
+  }
+
+  void Read(ScheduleAction& action) {
+    bool expiration;
+    Read(expiration);
+    if (expiration) {
+      ExpireWait value;
+      Fields(value.operation, value.sequence);
+      action = value;
+    } else {
+      int operation;
+      Read(operation);
+      action = operation;
+    }
   }
 
   template <class T>

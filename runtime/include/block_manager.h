@@ -1,7 +1,9 @@
 #pragma once
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <unordered_map>
 
 #include "block_state.h"
@@ -9,52 +11,100 @@
 
 namespace ltest {
 
-struct CoroBase;
-
 struct BlockManager {
-  // Maps a memory address to coroutines waiting on it.
+  // Maps a memory address to registrations waiting on it.
   // TODO(kmitkin): due to usage in as_atomic functions rewrite to custom hash
   // table & linked list
-  std::unordered_map<std::uintptr_t, std::deque<CoroBase *>> queues;
+  std::unordered_map<std::uintptr_t, std::deque<WaitRegistration *>> queues;
+  // Pending finite waiters also stay in address queues for notifications.
+  std::deque<WaitRegistration *> timed_waiters;
 
-  void BlockOn(BlockState state, CoroBase *coro) {
+  void BlockOn(WaitRegistration &wait) {
     SchedCtxGuard guard;
-    if (!queues.contains(state.addr)) {
-      queues[state.addr] = std::deque<CoroBase *>{};
-    }
-    queues[state.addr].push_back(coro);
+    queues[wait.state.addr].push_back(&wait);
+    if (wait.timed_pending) timed_waiters.push_back(&wait);
   }
 
-  bool IsBlocked(const BlockState &state, CoroBase *coro) {
+  bool IsBlocked(const WaitRegistration &wait) {
     SchedCtxGuard guard;
-    return state.addr &&
-           std::find(queues[state.addr].begin(), queues[state.addr].end(),
-                     coro) != queues[state.addr].end();
+    auto it = queues.find(wait.state.addr);
+    return it != queues.end() && std::find(it->second.begin(), it->second.end(),
+                                           &wait) != it->second.end();
+  }
+
+  std::size_t RequeueOn(std::intptr_t source, std::intptr_t destination,
+                        std::size_t max_wakes, std::size_t max_requeues) {
+    SchedCtxGuard guard;
+    const auto woken = UnblockOn(source, max_wakes);
+    auto it = queues.find(source);
+    if (it == queues.end()) return woken;
+
+    auto &from = it->second;
+    const auto moved = std::min(max_requeues, from.size());
+    if (source == destination || moved == 0) return woken + moved;
+
+    // Inserting a queue may rehash the map, but references stay valid.
+    auto &to = queues[destination];
+    for (std::size_t i = 0; i < moved; ++i) {
+      auto *wait = from.front();
+      from.pop_front();
+      wait->state.addr = destination;
+      to.push_back(wait);
+    }
+    return woken + moved;
   }
 
   std::size_t UnblockOn(std::intptr_t addr, std::size_t max_wakes) {
     SchedCtxGuard guard;
-    if (!queues.contains(addr)) [[unlikely]] {
-      return 0;
-    }
-    auto &queue = queues[addr];
-    size_t wakes = 0;
+    auto it = queues.find(addr);
+    if (it == queues.end()) return 0;
+    auto &queue = it->second;
+    std::size_t wakes = 0;
     for (; wakes < max_wakes && !queue.empty(); ++wakes) {
-      queue.pop_front();  // Can be spurious wake ups
+      auto *wait = queue.front();
+      queue.pop_front();
+      CompleteTimedWait(*wait, false);
     }
     return wakes;
   }
 
-  void UnblockAllOn(std::intptr_t addr) {
+  bool Expire(WaitRegistration &wait) {
     SchedCtxGuard guard;
-    auto queue_it = queues.find(addr);
-    if (queue_it == queues.end()) {
-      return;
-    }
-    queue_it->second.clear();
+    if (!wait.timed_pending) return false;
+    auto &queue = queues.at(wait.state.addr);
+    const auto it = std::find(queue.begin(), queue.end(), &wait);
+    assert(it != queue.end());
+    queue.erase(it);
+    CompleteTimedWait(wait, true);
+    return true;
   }
 
-  void UnblockAll() { queues.clear(); }
+  bool HasTimedWait() const {
+    SchedCtxGuard guard;
+    return !timed_waiters.empty();
+  }
+
+  void UnblockAllOn(std::intptr_t addr) {
+    UnblockOn(addr, std::numeric_limits<std::size_t>::max());
+  }
+
+  void UnblockAll() {
+    SchedCtxGuard guard;
+    while (!timed_waiters.empty())
+      CompleteTimedWait(*timed_waiters.front(), false);
+    queues.clear();
+  }
+
+ private:
+  void CompleteTimedWait(WaitRegistration &wait, bool timed_out) {
+    if (!wait.timed_pending) return;
+    const auto it =
+        std::find(timed_waiters.begin(), timed_waiters.end(), &wait);
+    assert(it != timed_waiters.end());
+    timed_waiters.erase(it);
+    wait.timed_pending = false;
+    wait.timed_out = timed_out;
+  }
 };
 
 inline BlockManager block_manager;

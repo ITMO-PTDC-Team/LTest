@@ -5,6 +5,7 @@
 #include <string>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "lincheck_dual.h"
@@ -63,9 +64,19 @@ struct EventDescription {
   }
 };
 
+struct ExpireWait {
+  int operation;
+  size_t sequence;
+
+  bool operator==(const ExpireWait&) const = default;
+};
+
+// An operation ID resumes that operation; expiration only makes it runnable.
+using ScheduleAction = std::variant<int, ExpireWait>;
+
 struct AttemptHistory {
   std::vector<OperationDescription> operations;
-  std::vector<int> ordering;
+  std::vector<ScheduleAction> ordering;
 };
 
 struct AttemptRequest : AttemptHistory {

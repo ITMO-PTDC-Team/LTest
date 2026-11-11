@@ -278,6 +278,38 @@ extern int pthread_mutex_lock(pthread_mutex_t *__mutex) __THROWNL {
                     it);
 }
 
+static bool IsSupportedClock(clockid_t clock) {
+  return clock == CLOCK_REALTIME || clock == CLOCK_MONOTONIC;
+}
+
+static bool IsZeroTimeout(const timespec *timeout) {
+  return timeout->tv_sec == 0 && timeout->tv_nsec == 0;
+}
+
+static int MutexTimedLock(pthread_mutex_t *mutex, const timespec *timeout) {
+  auto &lock = FindOrInsertMutex(mutex);
+  const bool acquired = std::visit([](auto &a) { return a.try_lock(); }, lock);
+  if (acquired) return 0;
+  if (timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000) return EINVAL;
+  if (IsZeroTimeout(timeout)) return ETIMEDOUT;
+  return std::visit([](auto &a) { return a.timed_lock(); }, lock) ? 0
+                                                                  : ETIMEDOUT;
+}
+
+extern int pthread_mutex_timedlock(pthread_mutex_t *__restrict mutex,
+                                   const timespec *__restrict timeout) {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_mutex_timedlock, mutex, timeout)
+  return MutexTimedLock(mutex, timeout);
+}
+
+extern int pthread_mutex_clocklock(pthread_mutex_t *__restrict mutex,
+                                   clockid_t clock,
+                                   const timespec *__restrict timeout) {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_mutex_clocklock, mutex, clock, timeout)
+  if (!IsSupportedClock(clock)) return EINVAL;
+  return MutexTimedLock(mutex, timeout);
+}
+
 /* Unlock a mutex.  */
 extern int pthread_mutex_unlock(pthread_mutex_t *__mutex) __THROWNL {
   PTHREAD_MOCK_INIT_ROUTINE(pthread_mutex_unlock, __mutex)
@@ -335,6 +367,33 @@ extern int pthread_cond_wait(pthread_cond_t *__restrict __cond,
   auto &c = InsertCond(__cond);
   std::visit([&c](auto &mutex) { c.wait(mutex); }, m);
   return 0;
+}
+
+static int CondTimedWait(pthread_cond_t *cond, pthread_mutex_t *mutex,
+                         const timespec *timeout) {
+  if (timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000) return EINVAL;
+  auto &m = FindOrInsertMutex(mutex);
+  auto &c = InsertCond(cond);
+  const bool notified = std::visit(
+      [&](auto &lock) { return c.timed_wait(lock, IsZeroTimeout(timeout)); },
+      m);
+  return notified ? 0 : ETIMEDOUT;
+}
+
+extern int pthread_cond_timedwait(pthread_cond_t *__restrict cond,
+                                  pthread_mutex_t *__restrict mutex,
+                                  const timespec *__restrict timeout) {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_cond_timedwait, cond, mutex, timeout)
+  return CondTimedWait(cond, mutex, timeout);
+}
+
+extern int pthread_cond_clockwait(pthread_cond_t *__restrict cond,
+                                  pthread_mutex_t *__restrict mutex,
+                                  clockid_t clock,
+                                  const timespec *__restrict timeout) {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_cond_clockwait, cond, mutex, clock, timeout)
+  if (!IsSupportedClock(clock)) return EINVAL;
+  return CondTimedWait(cond, mutex, timeout);
 }
 
 static decltype(shared_mutexes)::mapped_type &InsertSharedLock(
@@ -396,6 +455,51 @@ extern int pthread_rwlock_trywrlock(pthread_rwlock_t *__rwlock) {
   auto &it = InsertSharedLock(__rwlock);
   return std::visit(Overloads{[](auto &a) { return a.try_lock() ? 0 : EBUSY; }},
                     it);
+}
+
+static int RwlockTimedLock(pthread_rwlock_t *rwlock, const timespec *timeout,
+                           bool reader) {
+  auto &lock = InsertSharedLock(rwlock);
+  const bool acquired = std::visit(
+      [reader](auto &a) { return reader ? a.try_lock_shared() : a.try_lock(); },
+      lock);
+  if (acquired) return 0;
+  if (timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000) return EINVAL;
+  if (IsZeroTimeout(timeout)) return ETIMEDOUT;
+  const bool locked = std::visit(
+      [reader](auto &a) {
+        return reader ? a.timed_lock_shared() : a.timed_lock();
+      },
+      lock);
+  return locked ? 0 : ETIMEDOUT;
+}
+
+extern int pthread_rwlock_timedrdlock(pthread_rwlock_t *__restrict rwlock,
+                                      const timespec *__restrict timeout) {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_rwlock_timedrdlock, rwlock, timeout)
+  return RwlockTimedLock(rwlock, timeout, true);
+}
+
+extern int pthread_rwlock_timedwrlock(pthread_rwlock_t *__restrict rwlock,
+                                      const timespec *__restrict timeout) {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_rwlock_timedwrlock, rwlock, timeout)
+  return RwlockTimedLock(rwlock, timeout, false);
+}
+
+extern int pthread_rwlock_clockrdlock(pthread_rwlock_t *__restrict rwlock,
+                                      clockid_t clock,
+                                      const timespec *__restrict timeout) {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_rwlock_clockrdlock, rwlock, clock, timeout)
+  if (!IsSupportedClock(clock)) return EINVAL;
+  return RwlockTimedLock(rwlock, timeout, true);
+}
+
+extern int pthread_rwlock_clockwrlock(pthread_rwlock_t *__restrict rwlock,
+                                      clockid_t clock,
+                                      const timespec *__restrict timeout) {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_rwlock_clockwrlock, rwlock, clock, timeout)
+  if (!IsSupportedClock(clock)) return EINVAL;
+  return RwlockTimedLock(rwlock, timeout, false);
 }
 
 /* Unlock RWLOCK.  */

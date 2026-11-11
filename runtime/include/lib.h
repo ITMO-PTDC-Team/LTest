@@ -83,16 +83,23 @@ struct CoroBase : public std::enable_shared_from_this<CoroBase> {
   // Terminate the coroutine.
   void Terminate();
 
-  void SetBlocked(const BlockState& state) {
-    fstate = state;
-    block_manager.BlockOn(state, this);
+  void SetBlocked(const BlockState& state, bool timed = false) {
+    assert(!wait_.timed_pending);
+    wait_.state = state;
+    wait_.operation = id;
+    wait_.timed_out = false;
+    wait_.timed_pending = timed;
+    if (timed) ++wait_.sequence;
+    block_manager.BlockOn(wait_);
   }
 
-  BlockState GetBlockState() { return fstate; }
+  bool WasTimedOut() const { return wait_.timed_out; }
+
+  BlockState GetBlockState() { return wait_.state; }
 
   bool IsBlocked() {
     if (IsWaitingForIo(this)) return true;
-    if (!block_manager.IsBlocked(fstate, this)) {
+    if (!block_manager.IsBlocked(wait_)) {
       return false;
     }
     if (hasWakeupCondition()) {
@@ -142,7 +149,7 @@ struct CoroBase : public std::enable_shared_from_this<CoroBase> {
   // condition of wake up
   std::function<bool()> wakeup_condition_{nullptr};
 
-  BlockState fstate{};
+  WaitRegistration wait_;
   std::string_view name;
   boost::context::fiber ctx;
 

@@ -4,7 +4,6 @@
 #include <cassert>
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -146,7 +145,7 @@ namespace ltest {
 
 void CoroBase::Terminate() {
   returned = true;
-  fstate = {};
+  wait_.state = {};
   clearWakeupCondition();
 }
 

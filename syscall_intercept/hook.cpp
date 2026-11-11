@@ -32,24 +32,45 @@ static int ltest_sched_yield(long *result) {
   return 0;
 }
 
-static int ltest_futex(long arg0, long arg1, long arg2, long *result) {
-  debug(stderr, "caught futex(0x%lx, %ld), exp: %ld, cur: %d\n",
-        (unsigned long)arg0, arg1, arg2, *((int *)arg0));
+static int ltest_futex(long arg0, long arg1, long arg2, long arg3, long arg4,
+                       long arg5, long *result) {
+  debug(stderr, "caught futex(0x%lx, %ld), val: %ld\n", (unsigned long)arg0,
+        arg1, arg2);
   arg1 = arg1 & FUTEX_CMD_MASK;
   if (arg1 == FUTEX_WAIT || arg1 == FUTEX_WAIT_BITSET) {
+    const auto *timeout = reinterpret_cast<const timespec *>(arg3);
+    if (timeout && (timeout->tv_sec < 0 || timeout->tv_nsec < 0 ||
+                    timeout->tv_nsec >= 1000000000)) {
+      *result = -EINVAL;
+      return 0;
+    }
     auto fstate = ltest::BlockState{arg0, arg2};
     if (fstate.CanBeBlocked()) {
-      ltest::this_coro->SetBlocked(fstate);
-      // otherwise here will  be a infinity loop
+      // Zero deadlines remain polls. Positive finite waits can be notified or
+      // selected for expiration at a scheduling boundary.
+      const bool poll =
+          timeout && timeout->tv_sec == 0 && timeout->tv_nsec == 0;
+      if (!poll) ltest::this_coro->SetBlocked(fstate, timeout != nullptr);
       ltest::CoroCtxGuard guard;
       CoroYield();
-      *result = 0;
+      *result = poll || ltest::this_coro->WasTimedOut() ? -ETIMEDOUT : 0;
     } else {
       *result = -EAGAIN;
     }
   } else if (arg1 == FUTEX_WAKE || arg1 == FUTEX_WAKE_BITSET) {
     debug(stderr, "caught wake\n");
     *result = ltest::block_manager.UnblockOn(arg0, arg2);
+  } else if (arg1 == FUTEX_REQUEUE || arg1 == FUTEX_CMP_REQUEUE) {
+    const auto wakes = static_cast<std::int32_t>(arg2);
+    const auto requeues = static_cast<std::int32_t>(arg3);
+    if ((arg0 & 3) || (arg4 & 3) || wakes < 0 || requeues < 0) {
+      *result = -EINVAL;
+    } else if (arg1 == FUTEX_CMP_REQUEUE &&
+               !ltest::BlockState{arg0, arg5}.CanBeBlocked()) {
+      *result = -EAGAIN;
+    } else {
+      *result = ltest::block_manager.RequeueOn(arg0, arg4, wakes, requeues);
+    }
   } else {
     assert(false && "unsupported futex call");
   }
@@ -95,7 +116,7 @@ static int hook(long syscall_number, long arg0, long arg1, long arg2, long arg3,
     case SYS_sched_yield:
       return ltest_sched_yield(result);
     case SYS_futex:
-      return ltest_futex(arg0, arg1, arg2, result);
+      return ltest_futex(arg0, arg1, arg2, arg3, arg4, arg5, result);
     case SYS_epoll_create:
     case SYS_epoll_create1:
       *result = syscall_no_intercept(syscall_number, arg0);

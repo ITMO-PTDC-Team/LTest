@@ -11,18 +11,7 @@
 namespace ltest {
 
 struct mutex {
-  as_atomic void lock() {
-    while (locked) {
-      CoroCtxGuard guard;
-      this_coro->SetBlocked(state());
-      CoroYield();
-    }
-    locked = 1;
-    {
-      CoroCtxGuard guard;
-      CoroYield();
-    }
-  }
+  as_atomic void lock() { Lock(false); }
 
   as_atomic bool try_lock() {
     if (locked) {
@@ -38,6 +27,8 @@ struct mutex {
     return true;
   }
 
+  as_atomic bool timed_lock() { return Lock(true); }
+
   as_atomic void unlock() {
     locked = 0;
     // To have the ability schedule any coroutine.
@@ -49,6 +40,21 @@ struct mutex {
   }
 
  private:
+  as_atomic bool Lock(bool timed) {
+    while (locked) {
+      CoroCtxGuard guard;
+      this_coro->SetBlocked(state(), timed);
+      CoroYield();
+      if (timed && this_coro->WasTimedOut()) return false;
+    }
+    locked = 1;
+    {
+      CoroCtxGuard guard;
+      CoroYield();
+    }
+    return true;
+  }
+
   [[nodiscard]] std::intptr_t addr() const {
     return reinterpret_cast<std::intptr_t>(&locked);
   }
@@ -61,19 +67,7 @@ struct mutex {
 };
 
 struct recursive_mutex {
-  as_atomic void lock() {
-    if (owner_ == this_thread_id) {
-      ++depth_;
-      return;
-    }
-    while (owner_ != -1) {
-      CoroCtxGuard guard;
-      this_coro->SetBlocked(state());
-      CoroYield();
-    }
-    owner_ = this_thread_id;
-    depth_ = 1;
-  }
+  as_atomic void lock() { Lock(false); }
 
   as_atomic bool try_lock() {
     if (owner_ == this_thread_id) {
@@ -90,6 +84,8 @@ struct recursive_mutex {
     return true;
   }
 
+  as_atomic bool timed_lock() { return Lock(true); }
+
   as_atomic void unlock() {
     assert(owner_ == this_thread_id);
     if (--depth_ == 0) {
@@ -99,6 +95,22 @@ struct recursive_mutex {
   }
 
  private:
+  as_atomic bool Lock(bool timed) {
+    if (owner_ == this_thread_id) {
+      ++depth_;
+      return true;
+    }
+    while (owner_ != -1) {
+      CoroCtxGuard guard;
+      this_coro->SetBlocked(state(), timed);
+      CoroYield();
+      if (timed && this_coro->WasTimedOut()) return false;
+    }
+    owner_ = this_thread_id;
+    depth_ = 1;
+    return true;
+  }
+
   [[nodiscard]] std::intptr_t addr() const {
     return reinterpret_cast<std::intptr_t>(&owner_);
   }
@@ -113,13 +125,12 @@ struct condition_variable {
   // Accepts both mutexes and std::unique_lock wrappers.
   template <typename Mutex>
   as_atomic void wait(Mutex &lock) {
-    this_coro->SetBlocked({addr(), 1});
-    lock.unlock();
-    {
-      CoroCtxGuard guard;
-      CoroYield();
-    }
-    lock.lock();
+    Wait(lock, false);
+  }
+
+  template <typename Mutex>
+  as_atomic bool timed_wait(Mutex &lock, bool poll = false) {
+    return Wait(lock, true, poll);
   }
 
   as_atomic void notify_one() { block_manager.UnblockOn(addr(), 1); }
@@ -127,6 +138,21 @@ struct condition_variable {
   as_atomic void notify_all() { block_manager.UnblockAllOn(addr()); }
 
  private:
+  template <typename Mutex>
+  as_atomic bool Wait(Mutex &lock, bool timed, bool poll = false) {
+    // Register before unlock() can yield, for both ordinary and timed waits.
+    if (!poll) this_coro->SetBlocked({addr(), 1}, timed);
+    lock.unlock();
+    {
+      CoroCtxGuard guard;
+      CoroYield();
+    }
+    // Reacquiring can block and overwrite the coroutine's last wait outcome.
+    const bool notified = !poll && !this_coro->WasTimedOut();
+    lock.lock();
+    return notified;
+  }
+
   [[nodiscard]] std::intptr_t addr() const {
     return reinterpret_cast<std::intptr_t>(&wait_queue_);
   }
@@ -163,6 +189,24 @@ struct shared_mutex {
     write_ = this_thread_id;
     return true;
   }
+
+  as_atomic bool timed_lock() {
+    if (!mutex_.timed_lock()) return false;
+    std::unique_lock lock{mutex_, std::adopt_lock};
+    while (has_write()) {
+      if (!write_entered_.timed_wait(lock)) return false;
+    }
+    write_ = this_thread_id;
+    while (reader_count_ > 0) {
+      if (!no_readers_.timed_wait(lock)) {
+        // Release the writer reservation before waking competing waiters.
+        write_ = -1;
+        write_entered_.notify_all();
+        return false;
+      }
+    }
+    return true;
+  }
   // in pthread api, unlock_shared calls under the hood unlock()
   as_atomic void unlock() {
     std::unique_lock lock{mutex_};
@@ -189,6 +233,16 @@ struct shared_mutex {
     std::unique_lock lock{mutex_, std::try_to_lock};
     if (!lock.owns_lock() || has_write()) {
       return false;
+    }
+    ++reader_count_;
+    return true;
+  }
+
+  as_atomic bool timed_lock_shared() {
+    if (!mutex_.timed_lock()) return false;
+    std::unique_lock lock{mutex_, std::adopt_lock};
+    while (has_write()) {
+      if (!write_entered_.timed_wait(lock)) return false;
     }
     ++reader_count_;
     return true;

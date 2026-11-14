@@ -26,6 +26,7 @@ struct BlockManager {
   }
 
   bool IsBlocked(const WaitRegistration &wait) {
+    if (queues.empty()) return false;
     SchedCtxGuard guard;
     auto it = queues.find(wait.state.addr);
     return it != queues.end() && std::find(it->second.begin(), it->second.end(),

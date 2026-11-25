@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 #include <vector>
 
@@ -12,6 +14,7 @@
 using ltest::GetActiveStrategy;
 using ltest::this_coro;
 using ltest::this_thread_id;
+using ltest::wmm::AtomicRmwOp;
 using ltest::wmm::WmmUtils;
 
 namespace {
@@ -42,12 +45,11 @@ template <typename T>
 T ApplyLoadImpl(int choice_index);
 
 template <typename T>
-int GetLocationId(void* addr, T initial_value) {
+int GetLocationId(void* addr) {
   auto& graph = ltest::wmm::ExecutionGraph::GetInstance();
-  (void)initial_value;
-  auto* raw = reinterpret_cast<T*>(addr);
-  T init_value = __atomic_load_n(raw, __ATOMIC_RELAXED);
-  return graph.GetOrRegisterLocation<T>(addr, init_value, this_thread_id);
+  return graph.GetOrRegisterLocation(addr, [addr] {
+    return __atomic_load_n(static_cast<T*>(addr), __ATOMIC_RELAXED);
+  });
 }
 
 template <typename T>
@@ -77,7 +79,7 @@ int LoadCandidatesImpl(void* addr, int order) {
   }
 
   auto& graph = ltest::wmm::ExecutionGraph::GetInstance();
-  int location_id = GetLocationId<T>(addr, T{});
+  int location_id = GetLocationId<T>(addr);
   storage.graph = graph.LoadCandidates<T>(
       location_id,
       this_thread_id,
@@ -130,7 +132,7 @@ template <typename T>
 void StoreImpl(void* addr, int order, T value) {
   if (ltest::wmm::wmm_enabled && this_coro) {
     auto& graph = ltest::wmm::ExecutionGraph::GetInstance();
-    int location_id = GetLocationId<T>(addr, value);
+    int location_id = GetLocationId<T>(addr);
     graph.Store<T>(
         location_id,
         this_thread_id,
@@ -143,108 +145,95 @@ void StoreImpl(void* addr, int order, T value) {
 }
 
 template <typename T>
-struct CmpXchgResult {
-  T old;
+bool CmpXchgImpl(void* addr, void* expected, T desired, int success_order,
+                 int failure_order, bool is_weak) {
+  T expected_value;
+  std::memcpy(&expected_value, expected, sizeof(expected_value));
+  const auto success_mo = static_cast<std::memory_order>(success_order);
+  const auto failure_mo = static_cast<std::memory_order>(failure_order);
   bool success;
-};
-
-template <typename T>
-CmpXchgResult<T> CmpXchgImpl(
-    void* addr,
-    T expected,
-    T desired,
-    int success_order,
-    int failure_order,
-    bool is_weak) {
   if (ltest::wmm::wmm_enabled && this_coro) {
     auto& graph = ltest::wmm::ExecutionGraph::GetInstance();
-    int location_id = GetLocationId<T>(addr, expected);
-    T expected_copy = expected;
-    auto [rmw_success, read_value] = graph.ReadModifyWrite<T>(
-        location_id,
-        this_thread_id,
-        &expected_copy,
-        desired,
-        WmmUtils::OrderFromStd(static_cast<std::memory_order>(success_order)),
-        WmmUtils::OrderFromStd(static_cast<std::memory_order>(failure_order)));
-    return CmpXchgResult<T>{read_value, rmw_success};
+    int location_id = GetLocationId<T>(addr);
+    const auto result = graph.ReadModifyWrite<T>(
+        location_id, this_thread_id, &expected_value, desired,
+        WmmUtils::OrderFromStd(success_mo), WmmUtils::OrderFromStd(failure_mo));
+    success = result.first;
+  } else {
+    auto* atom = reinterpret_cast<std::atomic<T>*>(addr);
+    success = is_weak ? atom->compare_exchange_weak(expected_value, desired,
+                                                    success_mo, failure_mo)
+                      : atom->compare_exchange_strong(expected_value, desired,
+                                                      success_mo, failure_mo);
   }
 
-  auto* atom = reinterpret_cast<std::atomic<T>*>(addr);
-  T expected_copy = expected;
-  bool success = is_weak
-                     ? atom->compare_exchange_weak(
-                           expected_copy, desired,
-                           static_cast<std::memory_order>(success_order),
-                           static_cast<std::memory_order>(failure_order))
-                     : atom->compare_exchange_strong(
-                           expected_copy, desired,
-                           static_cast<std::memory_order>(success_order),
-                           static_cast<std::memory_order>(failure_order));
-  return CmpXchgResult<T>{expected_copy, success};
+  if (!success) {
+    std::memcpy(expected, &expected_value, sizeof(expected_value));
+  }
+  return success;
 }
 
 template <typename T>
-T AtomicRmwImpl(void* addr, int order, int op, T operand) {
-  // wmm graph currently models only compare_exchange rmw
-  // for other rmw ops fallback to real atomics
-  auto* atom = reinterpret_cast<std::atomic<T>*>(addr);
+T AtomicRmwImpl(void* addr, int order, AtomicRmwOp op, T operand) {
   auto order_mo = static_cast<std::memory_order>(order);
+  if (ltest::wmm::wmm_enabled && this_coro) {
+    auto& graph = ltest::wmm::ExecutionGraph::GetInstance();
+    int location_id = GetLocationId<T>(addr);
+    return graph.UnconditionalReadModifyWrite(
+        location_id, this_thread_id, op, operand,
+        WmmUtils::OrderFromStd(order_mo));
+  }
+
+  auto* atom = static_cast<std::atomic<T>*>(addr);
+  using U = std::make_unsigned_t<T>;
   switch (op) {
-    case LTEST_RMW_ADD: return atom->fetch_add(operand, order_mo);
-    case LTEST_RMW_SUB: return atom->fetch_sub(operand, order_mo);
-    case LTEST_RMW_AND: return atom->fetch_and(operand, order_mo);
-    case LTEST_RMW_OR: return atom->fetch_or(operand, order_mo);
-    case LTEST_RMW_XOR: return atom->fetch_xor(operand, order_mo);
-    case LTEST_RMW_XCHG: return atom->exchange(operand, order_mo);
-    default: {
-      // max/min/umax/umin через cas
-      T cur = atom->load(order_mo);
-      while (true) {
-        T next = cur;
-        switch (op) {
-          case LTEST_RMW_MAX: next = (cur > operand) ? cur : operand; break;
-          case LTEST_RMW_MIN: next = (cur < operand) ? cur : operand; break;
-          case LTEST_RMW_UMAX: {
-            using U = std::make_unsigned_t<T>;
-            next = (static_cast<U>(cur) > static_cast<U>(operand)) ? cur : operand;
-            break;
-          }
-          case LTEST_RMW_UMIN: {
-            using U = std::make_unsigned_t<T>;
-            next = (static_cast<U>(cur) < static_cast<U>(operand)) ? cur : operand;
-            break;
-          }
-          default: next = operand; break;
-        }
-        if (atom->compare_exchange_weak(cur, next, order_mo, order_mo)) {
-          return cur;
-        }
-      }
-    }
+    case AtomicRmwOp::FetchAdd:
+      return atom->fetch_add(operand, order_mo);
+    case AtomicRmwOp::FetchSub:
+      return atom->fetch_sub(operand, order_mo);
+    case AtomicRmwOp::FetchAnd:
+      return atom->fetch_and(operand, order_mo);
+    case AtomicRmwOp::FetchOr:
+      return atom->fetch_or(operand, order_mo);
+    case AtomicRmwOp::FetchXor:
+      return atom->fetch_xor(operand, order_mo);
+    case AtomicRmwOp::Exchange:
+      return atom->exchange(operand, order_mo);
+    case AtomicRmwOp::FetchMax:
+      return __atomic_fetch_max(static_cast<T*>(addr), operand, order);
+    case AtomicRmwOp::FetchMin:
+      return __atomic_fetch_min(static_cast<T*>(addr), operand, order);
+    case AtomicRmwOp::FetchUMax:
+      return __atomic_fetch_max(static_cast<U*>(addr), operand, order);
+    case AtomicRmwOp::FetchUMin:
+      return __atomic_fetch_min(static_cast<U*>(addr), operand, order);
+    default:
+      std::abort();
   }
 }
 
 }  // namespace
 
-extern "C" bool __ltest_wmm_load_i1(void* addr, int order) {
-  return LoadImpl<bool>(addr, order);
+// The generated hooks carry value bits as uint64_t. The suffix determines the
+// type used for the atomic operation, and the caller truncates the result.
+extern "C" uint64_t __ltest_wmm_load_i1(void* addr, int order) {
+  return static_cast<uint64_t>(LoadImpl<bool>(addr, order));
 }
 
-extern "C" int8_t __ltest_wmm_load_i8(void* addr, int order) {
-  return LoadImpl<int8_t>(addr, order);
+extern "C" uint64_t __ltest_wmm_load_i8(void* addr, int order) {
+  return static_cast<uint64_t>(LoadImpl<int8_t>(addr, order));
 }
 
-extern "C" int16_t __ltest_wmm_load_i16(void* addr, int order) {
-  return LoadImpl<int16_t>(addr, order);
+extern "C" uint64_t __ltest_wmm_load_i16(void* addr, int order) {
+  return static_cast<uint64_t>(LoadImpl<int16_t>(addr, order));
 }
 
-extern "C" int32_t __ltest_wmm_load_i32(void* addr, int order) {
-  return LoadImpl<int32_t>(addr, order);
+extern "C" uint64_t __ltest_wmm_load_i32(void* addr, int order) {
+  return static_cast<uint64_t>(LoadImpl<int32_t>(addr, order));
 }
 
-extern "C" int64_t __ltest_wmm_load_i64(void* addr, int order) {
-  return LoadImpl<int64_t>(addr, order);
+extern "C" uint64_t __ltest_wmm_load_i64(void* addr, int order) {
+  return static_cast<uint64_t>(LoadImpl<int64_t>(addr, order));
 }
 
 extern "C" int __ltest_wmm_load_candidates_i1(void* addr, int order) {
@@ -288,131 +277,88 @@ extern "C" int64_t __ltest_wmm_load_apply_i64(int choice_index) {
 }
 
 
-extern "C" void __ltest_wmm_store_i1(void* addr, int order, bool value) {
-  StoreImpl<bool>(addr, order, value);
+extern "C" void __ltest_wmm_store_i1(void* addr, int order, uint64_t value) {
+  StoreImpl<bool>(addr, order, static_cast<bool>(value));
 }
 
-extern "C" void __ltest_wmm_store_i8(void* addr, int order, int8_t value) {
-  StoreImpl<int8_t>(addr, order, value);
+extern "C" void __ltest_wmm_store_i8(void* addr, int order, uint64_t value) {
+  StoreImpl<int8_t>(addr, order, static_cast<int8_t>(value));
 }
 
-extern "C" void __ltest_wmm_store_i16(void* addr, int order, int16_t value) {
-  StoreImpl<int16_t>(addr, order, value);
+extern "C" void __ltest_wmm_store_i16(void* addr, int order, uint64_t value) {
+  StoreImpl<int16_t>(addr, order, static_cast<int16_t>(value));
 }
 
-extern "C" void __ltest_wmm_store_i32(void* addr, int order, int32_t value) {
-  StoreImpl<int32_t>(addr, order, value);
+extern "C" void __ltest_wmm_store_i32(void* addr, int order, uint64_t value) {
+  StoreImpl<int32_t>(addr, order, static_cast<int32_t>(value));
 }
 
-extern "C" void __ltest_wmm_store_i64(void* addr, int order, int64_t value) {
-  StoreImpl<int64_t>(addr, order, value);
+extern "C" void __ltest_wmm_store_i64(void* addr, int order, uint64_t value) {
+  StoreImpl<int64_t>(addr, order, static_cast<int64_t>(value));
 }
 
-
-extern "C" LTestCmpXchgResult_i1 __ltest_wmm_cmpxchg_i1(
-    void* addr,
-    bool expected,
-    bool desired,
-    int success_order,
-    int failure_order,
-    bool is_weak) {
-  auto result = CmpXchgImpl<bool>(
-      addr,
-      expected,
-      desired,
-      success_order,
-      failure_order,
-      is_weak);
-  return {result.old, result.success};
+extern "C" uint64_t __ltest_wmm_cmpxchg_i1(
+    void* addr, void* expected, uint64_t desired, int success_order,
+    int failure_order, uint64_t is_weak) {
+  return CmpXchgImpl<bool>(
+      addr, expected, static_cast<bool>(desired), success_order, failure_order,
+      static_cast<bool>(is_weak));
 }
 
-extern "C" LTestCmpXchgResult_i8 __ltest_wmm_cmpxchg_i8(
-    void* addr,
-    int8_t expected,
-    int8_t desired,
-    int success_order,
-    int failure_order,
-    bool is_weak) {
-  auto result = CmpXchgImpl<int8_t>(
-      addr,
-      expected,
-      desired,
-      success_order,
-      failure_order,
-      is_weak);
-  return {result.old, result.success};
+extern "C" uint64_t __ltest_wmm_cmpxchg_i8(
+    void* addr, void* expected, uint64_t desired, int success_order,
+    int failure_order, uint64_t is_weak) {
+  return CmpXchgImpl<int8_t>(
+      addr, expected, static_cast<int8_t>(desired), success_order, failure_order,
+      static_cast<bool>(is_weak));
 }
 
-extern "C" LTestCmpXchgResult_i16 __ltest_wmm_cmpxchg_i16(
-    void* addr,
-    int16_t expected,
-    int16_t desired,
-    int success_order,
-    int failure_order,
-    bool is_weak) {
-  auto result = CmpXchgImpl<int16_t>(
-      addr,
-      expected,
-      desired,
-      success_order,
-      failure_order,
-      is_weak);
-  return {result.old, result.success};
+extern "C" uint64_t __ltest_wmm_cmpxchg_i16(
+    void* addr, void* expected, uint64_t desired, int success_order,
+    int failure_order, uint64_t is_weak) {
+  return CmpXchgImpl<int16_t>(
+      addr, expected, static_cast<int16_t>(desired), success_order, failure_order,
+      static_cast<bool>(is_weak));
 }
 
-extern "C" LTestCmpXchgResult_i32 __ltest_wmm_cmpxchg_i32(
-    void* addr,
-    int32_t expected,
-    int32_t desired,
-    int success_order,
-    int failure_order,
-    bool is_weak) {
-  auto result = CmpXchgImpl<int32_t>(
-      addr,
-      expected,
-      desired,
-      success_order,
-      failure_order,
-      is_weak);
-  return {result.old, result.success};
+extern "C" uint64_t __ltest_wmm_cmpxchg_i32(
+    void* addr, void* expected, uint64_t desired, int success_order,
+    int failure_order, uint64_t is_weak) {
+  return CmpXchgImpl<int32_t>(
+      addr, expected, static_cast<int32_t>(desired), success_order, failure_order,
+      static_cast<bool>(is_weak));
 }
 
-extern "C" LTestCmpXchgResult_i64 __ltest_wmm_cmpxchg_i64(
-    void* addr,
-    int64_t expected,
-    int64_t desired,
-    int success_order,
-    int failure_order,
-    bool is_weak) {
-  auto result = CmpXchgImpl<int64_t>(
-      addr,
-      expected,
-      desired,
-      success_order,
-      failure_order,
-      is_weak);
-  return {result.old, result.success};
+extern "C" uint64_t __ltest_wmm_cmpxchg_i64(
+    void* addr, void* expected, uint64_t desired, int success_order,
+    int failure_order, uint64_t is_weak) {
+  return CmpXchgImpl<int64_t>(
+      addr, expected, static_cast<int64_t>(desired), success_order, failure_order,
+      static_cast<bool>(is_weak));
 }
 
-
-extern "C" int8_t __ltest_wmm_rmw_i8(
-    void* addr, int order, int op, int8_t operand) {
-  return AtomicRmwImpl<int8_t>(addr, order, op, operand);
+extern "C" uint64_t __ltest_wmm_rmw_i8(
+    void* addr, int order, AtomicRmwOp op, uint64_t operand) {
+  return static_cast<uint64_t>(
+      AtomicRmwImpl<int8_t>(addr, order, op, static_cast<int8_t>(operand)));
 }
 
-extern "C" int16_t __ltest_wmm_rmw_i16(
-    void* addr, int order, int op, int16_t operand) {
-  return AtomicRmwImpl<int16_t>(addr, order, op, operand);
+extern "C" uint64_t __ltest_wmm_rmw_i16(
+    void* addr, int order, AtomicRmwOp op, uint64_t operand) {
+  return static_cast<uint64_t>(
+      AtomicRmwImpl<int16_t>(addr, order, op, static_cast<int16_t>(operand)));
 }
 
-extern "C" int32_t __ltest_wmm_rmw_i32(
-    void* addr, int order, int op, int32_t operand) {
-  return AtomicRmwImpl<int32_t>(addr, order, op, operand);
+extern "C" uint64_t __ltest_wmm_rmw_i32(
+    void* addr, int order, AtomicRmwOp op, uint64_t operand) {
+  return static_cast<uint64_t>(
+      AtomicRmwImpl<int32_t>(addr, order, op, static_cast<int32_t>(operand)));
 }
 
-extern "C" int64_t __ltest_wmm_rmw_i64(
-    void* addr, int order, int op, int64_t operand) {
-  return AtomicRmwImpl<int64_t>(addr, order, op, operand);
+extern "C" uint64_t __ltest_wmm_rmw_i64(
+    void* addr, int order, AtomicRmwOp op, uint64_t operand) {
+  return static_cast<uint64_t>(
+      AtomicRmwImpl<int64_t>(addr, order, op, static_cast<int64_t>(operand)));
 }
 
 extern "C" int __ltest_wmm_choice(int candidates_count) {

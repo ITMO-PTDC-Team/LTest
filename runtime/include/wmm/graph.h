@@ -6,6 +6,7 @@
 #include <random>
 #include <ranges>
 #include <unordered_set>
+#include <utility>
 
 #include "../logger.h"
 #include "common.h"
@@ -31,33 +32,6 @@ class Graph {
   void Reset(int nThreads) {
     Clean();
     InitThreads(nThreads);
-  }
-
-  // TODO: add `ExecutionPolicy` or other way of specifying how to create edges
-  // (Random, BoundedModelChecker, etc.)
-  template <class T>
-  T AddReadEvent(int location, int threadId, MemoryOrder order) {
-    EventId eventId = events.size();
-    auto event = new ReadEvent<T>(eventId, nThreads, location, threadId, order);
-
-    // establish po-edge
-    CreatePoEdgeToEvent(event);  // prevInThread --po--> event
-
-    auto shuffledEvents = GetShuffledReadFromCandidates(event);
-    for (auto readFromEvent : shuffledEvents) {
-      // try reading from `readFromEvent`
-      if (TryCreateRfEdge(readFromEvent, event)) {
-        log() << "Read event " << event->AsString() << " now reads from "
-              << readFromEvent->AsString() << "\n";
-        break;
-      }
-    }
-
-    assert(event->readFrom != nullptr &&
-           "Read event must have appropriate write event to read from");
-    assert((event->readFrom->IsWrite() || event->readFrom->IsModifyRMW()) &&
-           "Read event must read from write or modifying rmw event");
-    return Event::GetReadValue<T>(event);
   }
 
   // creates a read event and returns all consistent read-from candidates
@@ -94,6 +68,15 @@ class Graph {
                                   true);
     assert(ok && "Chosen read candidate must be consistent");
     return Event::GetReadValue<T>(candidate.read_event);
+  }
+
+  template <class T>
+  EventId AddInitialWriteEvent(T value) {
+    // Use the thread-independent initial write's ID as the location ID.
+    EventId location = events.size();
+    events.push_back(new WriteEvent<T>(location, nThreads, location, -1,
+                                       MemoryOrder::Relaxed, value));
+    return location;
   }
 
   template <class T>
@@ -241,27 +224,15 @@ class Graph {
     // remember the event we read from
     read->SetReadFromEvent(write);
 
-    // update the clock if synchronized-with relation has appeared
-    // and save the old clock in case snapshot is discarded
-    VectorClock oldClock;
-    bool isClockUpdated = false;
-
-    // update the last seq-cst write event in case of successful RMW event
-    // and save the old value in case snapshot is discarded
-    EventId oldLastSeqCstWriteEvent = lastSeqCstWriteEvents[read->location];
-
-    // Applying rel-acq semantics via establishing synchronized-with (SW)
-    // relation
-    if (read->IsAtLeastAcquire() && write->IsAtLeastRelease() &&
-        // TODO: maybe somehow get rid of the sc-edges instead?
-        !(read->IsSeqCst() &&
-          write->IsSeqCst())  // this case no need to consider, because we have
-                              // sc edges instead
-    ) {
-      isClockUpdated = true;
-      // save the old clock
-      oldClock = read->clock;
-      // instantitate a SW (synchronized-with) relation
+    // Seq-cst pairs use the SC edge instead of the release/acquire clock join.
+    const bool synchronizes = read->IsAtLeastAcquire() &&
+                              write->IsAtLeastRelease() &&
+                              !(read->IsSeqCst() && write->IsSeqCst());
+    const bool updatesClock =
+        synchronizes ||
+        (read->IsSeqCst() && GetLastSeqCstWriteEventId(read->location) != -1);
+    auto oldClock = updatesClock ? read->clock : VectorClock{};
+    if (synchronizes) {
       read->clock.UniteWith(write->clock);
     }
 
@@ -303,10 +274,6 @@ class Graph {
         CreateSeqCstReadWriteCoherenceEdges(write, read);
         // Seq-Cst / MO Consistency (if locations match)
         CreateSeqCstConsistencyEdges(read);  // prevScCstWrite --mo--> event
-
-        // update last seq_cst write (will be restored in case of snapshot
-        // discard)
-        lastSeqCstWriteEvents[read->location] = read->id;
       }
 
       // Write-Read Coherence
@@ -324,6 +291,9 @@ class Graph {
 
     bool isConsistent = IsConsistent();
     if (isConsistent && commit) {
+      if (read->IsSeqCst() && read->IsModifyRMW()) {
+        lastSeqCstWriteEvents[read->location] = read->id;
+      }
       log() << "Consistent graph:" << "\n";
       Print(log());
       // preserve added edges and other modifications
@@ -341,12 +311,9 @@ class Graph {
     DiscardSnapshot();
     // remove rf-edge
     read->SetReadFromEvent(nullptr);
-    // restore old clock if necessary
-    if (isClockUpdated) {
-      read->clock = oldClock;
+    if (updatesClock) {
+      read->clock = std::move(oldClock);
     }
-    // restore last seq-cst write event
-    lastSeqCstWriteEvents[read->location] = oldLastSeqCstWriteEvent;
     Print(log());
 
     return isConsistent;
@@ -520,6 +487,9 @@ class Graph {
   // W'_x --hb--> W_x  =>  W'_x --mo--> W_x
   void CreateWriteWriteCoherenceEdges(Event* event) {
     assert(event->IsWriteOrRMW());
+    EventId initialWriteId = event->location;
+    assert(initialWriteId >= 0 && initialWriteId < event->id);
+    AddEdge(EdgeType::MO, initialWriteId, event->id);
 
     IterateThroughMostRecentEventsByPredicate(
         [event](Event* otherEvent) -> bool {

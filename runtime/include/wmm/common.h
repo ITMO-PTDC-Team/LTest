@@ -1,7 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <cstdlib>
 #include <string>
+
+#include "../wmm_runtime.h"
 
 namespace ltest::wmm {
 
@@ -11,18 +14,6 @@ using EdgeId = int;
 enum class MemoryOrder { Relaxed, Acquire, Release, AcqRel, SeqCst };
 
 enum class EventType { DUMMY, READ, WRITE, RMW };
-
-/// Operation kind for unconditional RMWs (exchange, fetch_*, etc.).
-enum class AtomicRmwOp {
-  Exchange,
-  FetchAdd,
-  FetchSub,
-  FetchAnd,
-  FetchOr,
-  FetchXor,
-  FetchMin,
-  FetchMax,
-};
 
 enum class EdgeType {
   PO,  // program order / sequenced before
@@ -95,7 +86,12 @@ struct WmmUtils {
         return "fetch_min";
       case AtomicRmwOp::FetchMax:
         return "fetch_max";
+      case AtomicRmwOp::FetchUMin:
+        return "fetch_umin";
+      case AtomicRmwOp::FetchUMax:
+        return "fetch_umax";
     }
+    std::abort();
   }
 
   inline static std::string EdgeTypeToString(EdgeType type) {
@@ -110,10 +106,6 @@ struct WmmUtils {
         return "mo";
     }
   }
-
-  // thread id to which all initalization events (constructors of atomics) will
-  // belong to
-  inline static int INIT_THREAD_ID = 0;
 };
 
 }  // namespace ltest::wmm

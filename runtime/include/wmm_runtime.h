@@ -2,21 +2,23 @@
 
 #include <cstdint>
 
-// коды операций rmw, которые llvmpass передаёт в runtime
-// нужны, чтобы одна функция __ltest_wmm_rmw_ обслуживала все rmw
-// соответствие задаётся в yieldpass.cpp - AtomicRMWInst::getOperation()
-enum LTestRmwOp : int {
-  LTEST_RMW_ADD = 0,
-  LTEST_RMW_SUB = 1,
-  LTEST_RMW_AND = 2,
-  LTEST_RMW_OR = 3,
-  LTEST_RMW_XOR = 4,
-  LTEST_RMW_XCHG = 5,
-  LTEST_RMW_MAX = 6,
-  LTEST_RMW_MIN = 7,
-  LTEST_RMW_UMAX = 8,
-  LTEST_RMW_UMIN = 9,
+namespace ltest::wmm {
+
+/// Operation codes shared by the LLVM pass and WMM runtime.
+enum class AtomicRmwOp : int {
+  FetchAdd = 0,
+  FetchSub = 1,
+  FetchAnd = 2,
+  FetchOr = 3,
+  FetchXor = 4,
+  Exchange = 5,
+  FetchMax = 6,
+  FetchMin = 7,
+  FetchUMax = 8,
+  FetchUMin = 9,
 };
+
+}  // namespace ltest::wmm
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,11 +28,11 @@ extern "C" {
 // index in [0, candidates_count)
 int __ltest_wmm_choice(int candidates_count);
 
-bool __ltest_wmm_load_i1(void* addr, int order);
-int8_t __ltest_wmm_load_i8(void* addr, int order);
-int16_t __ltest_wmm_load_i16(void* addr, int order);
-int32_t __ltest_wmm_load_i32(void* addr, int order);
-int64_t __ltest_wmm_load_i64(void* addr, int order);
+uint64_t __ltest_wmm_load_i1(void* addr, int order);
+uint64_t __ltest_wmm_load_i8(void* addr, int order);
+uint64_t __ltest_wmm_load_i16(void* addr, int order);
+uint64_t __ltest_wmm_load_i32(void* addr, int order);
+uint64_t __ltest_wmm_load_i64(void* addr, int order);
 
 // candidate's load api for llvmpass
 int __ltest_wmm_load_candidates_i1(void* addr, int order);
@@ -46,84 +48,36 @@ int32_t __ltest_wmm_load_apply_i32(int choice_index);
 int64_t __ltest_wmm_load_apply_i64(int choice_index);
 
 
-void __ltest_wmm_store_i1(void* addr, int order, bool value);
-void __ltest_wmm_store_i8(void* addr, int order, int8_t value);
-void __ltest_wmm_store_i16(void* addr, int order, int16_t value);
-void __ltest_wmm_store_i32(void* addr, int order, int32_t value);
-void __ltest_wmm_store_i64(void* addr, int order, int64_t value);
+void __ltest_wmm_store_i1(void* addr, int order, uint64_t value);
+void __ltest_wmm_store_i8(void* addr, int order, uint64_t value);
+void __ltest_wmm_store_i16(void* addr, int order, uint64_t value);
+void __ltest_wmm_store_i32(void* addr, int order, uint64_t value);
+void __ltest_wmm_store_i64(void* addr, int order, uint64_t value);
 
+uint64_t __ltest_wmm_rmw_i8(void* addr, int order, ltest::wmm::AtomicRmwOp op,
+                           uint64_t operand);
+uint64_t __ltest_wmm_rmw_i16(void* addr, int order, ltest::wmm::AtomicRmwOp op,
+                            uint64_t operand);
+uint64_t __ltest_wmm_rmw_i32(void* addr, int order, ltest::wmm::AtomicRmwOp op,
+                            uint64_t operand);
+uint64_t __ltest_wmm_rmw_i64(void* addr, int order, ltest::wmm::AtomicRmwOp op,
+                            uint64_t operand);
 
-struct LTestCmpXchgResult_i1 {
-  bool old;
-  bool success;
-};
-
-struct LTestCmpXchgResult_i8 {
-  int8_t old;
-  bool success;
-};
-
-struct LTestCmpXchgResult_i16 {
-  int16_t old;
-  bool success;
-};
-
-struct LTestCmpXchgResult_i32 {
-  int32_t old;
-  bool success;
-};
-
-struct LTestCmpXchgResult_i64 {
-  int64_t old;
-  bool success;
-};
-
-
-int8_t __ltest_wmm_rmw_i8(void* addr, int order, int op, int8_t operand);
-int16_t __ltest_wmm_rmw_i16(void* addr, int order, int op, int16_t operand);
-int32_t __ltest_wmm_rmw_i32(void* addr, int order, int op, int32_t operand);
-int64_t __ltest_wmm_rmw_i64(void* addr, int order, int op, int64_t operand);
-
-LTestCmpXchgResult_i1 __ltest_wmm_cmpxchg_i1(
-    void* addr,
-    bool expected,
-    bool desired,
-    int success_order,
-  int failure_order,
-  bool is_weak);
-
-LTestCmpXchgResult_i8 __ltest_wmm_cmpxchg_i8(
-    void* addr,
-    int8_t expected,
-    int8_t desired,
-    int success_order,
-  int failure_order,
-  bool is_weak);
-
-LTestCmpXchgResult_i16 __ltest_wmm_cmpxchg_i16(
-    void* addr,
-    int16_t expected,
-    int16_t desired,
-    int success_order,
-  int failure_order,
-  bool is_weak);
-
-LTestCmpXchgResult_i32 __ltest_wmm_cmpxchg_i32(
-    void* addr,
-    int32_t expected,
-    int32_t desired,
-    int success_order,
-  int failure_order,
-  bool is_weak);
-
-LTestCmpXchgResult_i64 __ltest_wmm_cmpxchg_i64(
-    void* addr,
-    int64_t expected,
-    int64_t desired,
-    int success_order,
-  int failure_order,
-  bool is_weak);
-
+uint64_t __ltest_wmm_cmpxchg_i1(void* addr, void* expected, uint64_t desired,
+                              int success_order, int failure_order,
+                              uint64_t is_weak);
+uint64_t __ltest_wmm_cmpxchg_i8(void* addr, void* expected, uint64_t desired,
+                              int success_order, int failure_order,
+                              uint64_t is_weak);
+uint64_t __ltest_wmm_cmpxchg_i16(void* addr, void* expected, uint64_t desired,
+                               int success_order, int failure_order,
+                               uint64_t is_weak);
+uint64_t __ltest_wmm_cmpxchg_i32(void* addr, void* expected, uint64_t desired,
+                               int success_order, int failure_order,
+                               uint64_t is_weak);
+uint64_t __ltest_wmm_cmpxchg_i64(void* addr, void* expected, uint64_t desired,
+                               int success_order, int failure_order,
+                               uint64_t is_weak);
 
 #ifdef __cplusplus
 }

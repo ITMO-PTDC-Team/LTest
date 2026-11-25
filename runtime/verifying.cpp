@@ -9,6 +9,7 @@
 
 #include "fork_round.h"
 #include "minimization_smart.h"
+#include "wmm/wmm.h"
 
 namespace ltest {
 
@@ -290,7 +291,7 @@ Opts ParseOpts() {
   opts.expect_failure = FLAGS_expect_failure;
   opts.exploration_runs = FLAGS_exploration_runs;
   opts.minimization_runs = FLAGS_minimization_runs;
-  opts.wmm_enabled = wmm_enabled = FLAGS_wmm_enabled;
+  opts.wmm_enabled = wmm::wmm_enabled = FLAGS_wmm_enabled;
   opts.verbose = FLAGS_verbose;
   opts.typ = FromLiteral(std::move(FLAGS_strategy));
   opts.depth = FLAGS_depth;

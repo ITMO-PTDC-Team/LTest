@@ -29,12 +29,6 @@ class ExecutionGraph {
   // Empties graph events and sets new number of threads.
   void Reset(int nThreads) {
     log() << "Reset Graph: threads=" << nThreads << "\n";
-    this->nThreads = nThreads;
-    this->nextLocationId = 0;
-
-    // for lazy addr-location registration we bind init-write to the
-    // registering worker thread
-    WmmUtils::INIT_THREAD_ID = 0;
 
     locationByAddr.clear();
 
@@ -42,47 +36,15 @@ class ExecutionGraph {
     graph.Print(log());
   }
 
-  // When new location is constructed, it registers itself in the wmm-graph
-  // in order to generate corresponding initialization event.
   template <class T>
-  int RegisterLocation(T value, int registrarThreadId = WmmUtils::INIT_THREAD_ID) {
-    SchedCtxGuard guard;
-    if (registrarThreadId < 0 || registrarThreadId >= nThreads) {
-      registrarThreadId = 0;
-    }
-    int currentLocationId = nextLocationId++;
-    log() << "Register location: loc-" << currentLocationId
-          << ", init value=" << value
-          << ", registrar thread=" << registrarThreadId << "\n";
-    graph.AddWriteEvent(currentLocationId, registrarThreadId,
-                        MemoryOrder::SeqCst, value);
-
-    graph.Print(log());
-    return currentLocationId;
-  }
-
-  template <class T>
-  int GetOrRegisterLocation(void* addr, T initial_value, int threadId) {
+  int GetOrRegisterLocation(void* addr, T readInitialValue) {
     auto it = locationByAddr.find(addr);
     if (it != locationByAddr.end()) {
       return it->second;
     }
-    int locationId = RegisterLocation(initial_value, threadId);
-    locationByAddr[addr] = locationId;
+    EventId locationId = graph.AddInitialWriteEvent(readInitialValue());
+    locationByAddr.emplace(addr, locationId);
     return locationId;
-  }
-
-  template <class T>
-  T Load(int location, int threadId, MemoryOrder order) {
-    SchedCtxGuard guard;
-    // TODO: if we now only do real atomics, then they should be stored in
-    // graph, I guess?
-    log() << "Load: loc-" << location << ", thread=" << threadId
-          << ", order=" << WmmUtils::OrderToString(order) << "\n";
-    T readValue = graph.AddReadEvent<T>(location, threadId, order);
-    log() << "Read value: " << readValue << "\n";
-    graph.Print(log());
-    return readValue;
   }
 
   // all consistent read-from candidates for the requested load
@@ -155,11 +117,8 @@ class ExecutionGraph {
   ExecutionGraph() = default;
   ~ExecutionGraph() = default;
 
-  int nThreads = 0;
-  int nextLocationId = 0;
   std::unordered_map<void*, int> locationByAddr;
   Graph graph;
-  // TODO: here can add real atomic's name via clangpass
 };
 
 }  // namespace ltest::wmm

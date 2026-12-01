@@ -122,8 +122,10 @@ class Graph {
     for (auto readFromEvent : shuffledEvents) {
       // try reading from `readFromEvent`
       if (TryCreateRfEdge(readFromEvent, event)) {
-        log() << "RMW event " << event->AsString() << " now reads from "
-              << readFromEvent->AsString() << "\n";
+        if (auto& logger = log(); logger.verbose) {
+          logger << "RMW event " << event->AsString() << " now reads from "
+                 << readFromEvent->AsString() << "\n";
+        }
         break;
       }
     }
@@ -150,8 +152,10 @@ class Graph {
     auto shuffledEvents = GetShuffledReadFromCandidates(event);
     for (auto readFromEvent : shuffledEvents) {
       if (TryCreateRfEdge(readFromEvent, event)) {
-        log() << "Unconditional RMW event " << event->AsString()
-              << " now reads from " << readFromEvent->AsString() << "\n";
+        if (auto& logger = log(); logger.verbose) {
+          logger << "Unconditional RMW event " << event->AsString()
+                 << " now reads from " << readFromEvent->AsString() << "\n";
+        }
         break;
       }
     }
@@ -161,6 +165,12 @@ class Graph {
     assert((event->readFrom->IsWrite() || event->readFrom->IsModifyRMW()) &&
            "RMW event must read from write or modifying rmw event");
     return Event::GetReadValue<T>(event);
+  }
+
+  void Print(Logger& logger) const {
+    if (logger.verbose) {
+      Print<Logger>(logger);
+    }
   }
 
   template <typename Out>
@@ -216,6 +226,12 @@ class Graph {
            "Write and Read events must be of correct type");
     assert(write->location == read->location &&
            "Write and Read events must be of the same location");
+
+    if ((read->order == MemoryOrder::Plain ||
+         write->order == MemoryOrder::Plain) &&
+        !write->HappensBefore(read)) {
+      return false;
+    }
 
     StartSnapshot();
 

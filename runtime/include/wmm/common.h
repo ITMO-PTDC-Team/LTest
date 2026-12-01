@@ -11,7 +11,7 @@ namespace ltest::wmm {
 using EventId = int;
 using EdgeId = int;
 
-enum class MemoryOrder { Relaxed, Acquire, Release, AcqRel, SeqCst };
+enum class MemoryOrder { Plain, Relaxed, Acquire, Release, AcqRel, SeqCst };
 
 enum class EventType { DUMMY, READ, WRITE, RMW };
 
@@ -42,6 +42,8 @@ struct WmmUtils {
 
   inline static std::string OrderToString(MemoryOrder order) {
     switch (order) {
+      case MemoryOrder::Plain:
+        return "Plain";
       case MemoryOrder::Relaxed:
         return "Relaxed";
       case MemoryOrder::Acquire:

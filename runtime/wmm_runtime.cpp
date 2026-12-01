@@ -5,44 +5,30 @@
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
-#include <vector>
 
+#include "include/coro_ctx_guard.h"
 #include "include/lib.h"
 #include "include/scheduler.h"
 #include "include/wmm/wmm.h"
 
 using ltest::GetActiveStrategy;
+using ltest::log;
 using ltest::this_coro;
 using ltest::this_thread_id;
 using ltest::wmm::AtomicRmwOp;
+using ltest::wmm::MemoryOrder;
 using ltest::wmm::WmmUtils;
+using ltest::wmm::kPlainAccess;
 
 namespace {
 
-template <typename T>
-struct CandidateStorage {
-  bool use_graph = false;
-  std::vector<typename ltest::wmm::Graph::template ReadCandidate<T>> graph;
-  std::vector<T> direct;
-};
-
-template <typename T>
-CandidateStorage<T>& GetCandidateStorageForThread(int thread_id) {
-  static std::vector<CandidateStorage<T>> storage;
-  if (thread_id < 0) {
-    thread_id = 0;
-  }
-  if (storage.size() <= static_cast<size_t>(thread_id)) {
-    storage.resize(thread_id + 1);
-  }
-  return storage[thread_id];
+bool CanTrackStorage() {
+  return ltest::ltest_coro_ctx && ltest::wmm::wmm_enabled;
 }
 
-template <typename T>
-int LoadCandidatesImpl(void* addr, int order);
-
-template <typename T>
-T ApplyLoadImpl(int choice_index);
+bool CanModelAccess() {
+  return ltest::wmm::wmm_enabled && this_coro;
+}
 
 template <typename T>
 int GetLocationId(void* addr) {
@@ -53,94 +39,83 @@ int GetLocationId(void* addr) {
 }
 
 template <typename T>
-T LoadImpl(void* addr, int order) {
-  int candidates_count = LoadCandidatesImpl<T>(addr, order);
-  int choice_index = __ltest_wmm_choice(candidates_count);
-  return ApplyLoadImpl<T>(choice_index);
-}
-
-template <typename T>
-int LoadCandidatesImpl(void* addr, int order) {
-  auto& storage = GetCandidateStorageForThread<T>(this_thread_id);
-  storage.graph.clear();
-  storage.direct.clear();
-
-  if (!ltest::wmm::wmm_enabled || !this_coro) {
-    // read the real atomic directly
-    auto* atom = reinterpret_cast<std::atomic<T>*>(addr);
-    storage.direct.push_back(
-        atom->load(static_cast<std::memory_order>(order)));
-    log() << "[WMM][candidates][direct] thread=" << this_thread_id
-        << " addr=" << addr << " order=" << order
-        << " count=" << storage.direct.size()
-        << " value0=" << storage.direct.front() << "\n";
-    storage.use_graph = false;
-    return static_cast<int>(storage.direct.size());
-  }
-
+T LoadFromGraph(void* addr, int location_id, int order) {
   auto& graph = ltest::wmm::ExecutionGraph::GetInstance();
-  int location_id = GetLocationId<T>(addr);
-  storage.graph = graph.LoadCandidates<T>(
-      location_id,
-      this_thread_id,
-      WmmUtils::OrderFromStd(static_cast<std::memory_order>(order)));
-  storage.use_graph = true;
-  assert(!storage.graph.empty() && "WMM graph returned no read candidates");
+  const auto memory_order = order == kPlainAccess
+                                ? MemoryOrder::Plain
+                                : WmmUtils::OrderFromStd(
+                                      static_cast<std::memory_order>(order));
+  auto candidates =
+      graph.LoadCandidates<T>(location_id, this_thread_id, memory_order);
+  assert(!candidates.empty() && "WMM graph returned no read candidates");
 
-  log() << "[WMM][candidates][graph] thread=" << this_thread_id
-        << " loc=" << location_id << " addr=" << addr << " order="
-        << order << " count=" << storage.graph.size() << "\n";
-  for (size_t i = 0; i < storage.graph.size(); ++i) {
-    const auto& c = storage.graph[i];
-    log() << "  [" << i << "] value=" << c.value
-          << " write=" << c.write_event->AsString()
-          << " read=" << c.read_event->AsString() << "\n";
-  }
-
-  return static_cast<int>(storage.graph.size());
-}
-
-template <typename T>
-T ApplyLoadImpl(int choice_index) {
-  auto& storage = GetCandidateStorageForThread<T>(this_thread_id);
-  if (storage.use_graph) {
-    if (choice_index < 0 ||
-        static_cast<size_t>(choice_index) >= storage.graph.size()) {
-      choice_index = 0;
+  if (auto& logger = log(); logger.verbose) {
+    logger << "[WMM][candidates][graph] thread=" << this_thread_id
+           << " loc=" << location_id << " addr=" << addr << " order=" << order
+           << " count=" << candidates.size() << "\n";
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      const auto& c = candidates[i];
+      logger << "  [" << i << "] value=" << c.value
+             << " write=" << c.write_event->AsString()
+             << " read=" << c.read_event->AsString() << "\n";
     }
-    auto& graph = ltest::wmm::ExecutionGraph::GetInstance();
-    T value = graph.ApplyReadCandidate<T>(storage.graph[choice_index]);
-    storage.graph.clear();
-    storage.use_graph = false;
-    return value;
   }
 
-  if (storage.direct.empty()) {
-    return T{};
-  }
+  int choice_index = __ltest_wmm_choice(static_cast<int>(candidates.size()));
   if (choice_index < 0 ||
-      static_cast<size_t>(choice_index) >= storage.direct.size()) {
+      static_cast<size_t>(choice_index) >= candidates.size()) {
     choice_index = 0;
   }
-  T value = storage.direct[choice_index];
-  storage.direct.clear();
-  storage.use_graph = false;
-  return value;
+  return graph.ApplyReadCandidate<T>(candidates[choice_index]);
+}
+
+template <typename T>
+T LoadImpl(void* addr, int order) {
+  if (order == kPlainAccess) {
+    if (CanModelAccess()) {
+      ltest::SchedCtxGuard guard;
+      auto& graph = ltest::wmm::ExecutionGraph::GetInstance();
+      if (auto location = graph.FindLocation(addr, sizeof(T))) {
+        return LoadFromGraph<T>(addr, *location, order);
+      }
+    }
+    T value;
+    std::memcpy(&value, addr, sizeof(value));
+    return value;
+  }
+  if (!CanModelAccess()) {
+    auto* atom = static_cast<std::atomic<T>*>(addr);
+    return atom->load(static_cast<std::memory_order>(order));
+  }
+  ltest::SchedCtxGuard guard;
+  return LoadFromGraph<T>(addr, GetLocationId<T>(addr), order);
 }
 
 template <typename T>
 void StoreImpl(void* addr, int order, T value) {
-  if (ltest::wmm::wmm_enabled && this_coro) {
+  if (order == kPlainAccess) {
+    if (CanModelAccess()) {
+      ltest::SchedCtxGuard guard;
+      auto& graph = ltest::wmm::ExecutionGraph::GetInstance();
+      if (auto location = graph.FindLocation(addr, sizeof(T))) {
+        graph.Store(*location, this_thread_id, MemoryOrder::Plain, value);
+      }
+    }
+    std::memcpy(addr, &value, sizeof(value));
+    return;
+  }
+  if (CanModelAccess()) {
+    ltest::SchedCtxGuard guard;
     auto& graph = ltest::wmm::ExecutionGraph::GetInstance();
     int location_id = GetLocationId<T>(addr);
-    graph.Store<T>(
+    graph.Store(
         location_id,
         this_thread_id,
         WmmUtils::OrderFromStd(static_cast<std::memory_order>(order)),
         value);
     return;
   }
-  auto* atom = reinterpret_cast<std::atomic<T>*>(addr);
+  auto* atom = static_cast<std::atomic<T>*>(addr);
   atom->store(value, static_cast<std::memory_order>(order));
 }
 
@@ -152,7 +127,8 @@ bool CmpXchgImpl(void* addr, void* expected, T desired, int success_order,
   const auto success_mo = static_cast<std::memory_order>(success_order);
   const auto failure_mo = static_cast<std::memory_order>(failure_order);
   bool success;
-  if (ltest::wmm::wmm_enabled && this_coro) {
+  if (CanModelAccess()) {
+    ltest::SchedCtxGuard guard;
     auto& graph = ltest::wmm::ExecutionGraph::GetInstance();
     int location_id = GetLocationId<T>(addr);
     const auto result = graph.ReadModifyWrite<T>(
@@ -176,7 +152,8 @@ bool CmpXchgImpl(void* addr, void* expected, T desired, int success_order,
 template <typename T>
 T AtomicRmwImpl(void* addr, int order, AtomicRmwOp op, T operand) {
   auto order_mo = static_cast<std::memory_order>(order);
-  if (ltest::wmm::wmm_enabled && this_coro) {
+  if (CanModelAccess()) {
+    ltest::SchedCtxGuard guard;
     auto& graph = ltest::wmm::ExecutionGraph::GetInstance();
     int location_id = GetLocationId<T>(addr);
     return graph.UnconditionalReadModifyWrite(
@@ -214,12 +191,45 @@ T AtomicRmwImpl(void* addr, int order, AtomicRmwOp op, T operand) {
 
 }  // namespace
 
-// The generated hooks carry value bits as uint64_t. The suffix determines the
-// type used for the atomic operation, and the caller truncates the result.
-extern "C" uint64_t __ltest_wmm_load_i1(void* addr, int order) {
-  return static_cast<uint64_t>(LoadImpl<bool>(addr, order));
+ltest::wmm::ExecutionGraph& ltest::wmm::ExecutionGraph::GetInstance() {
+  static ExecutionGraph instance;
+  return instance;
 }
 
+void ltest::wmm::ExecutionGraph::Reset(int nThreads) {
+  log() << "Reset Graph: threads=" << nThreads << "\n";
+  locationByAddr.clear();
+  heapSizes.clear();
+  graph.Reset(nThreads);
+  graph.Print(log());
+}
+
+extern "C" void __ltest_begin_storage_lifetime(void* addr, uint64_t size) {
+  if (CanTrackStorage() && size != 0) {
+    ltest::SchedCtxGuard guard;
+    ltest::wmm::ExecutionGraph::GetInstance().ForgetStorage(
+        reinterpret_cast<uintptr_t>(addr), size);
+  }
+}
+
+extern "C" void __ltest_heap_allocation(void* addr, uint64_t size,
+                                       void* previous) {
+  if (CanTrackStorage() && addr) {
+    ltest::SchedCtxGuard guard;
+    ltest::wmm::ExecutionGraph::GetInstance().AllocateStorage(addr, size,
+                                                             previous);
+  }
+}
+
+extern "C" void __ltest_heap_free(void* addr) {
+  if (CanTrackStorage() && addr) {
+    ltest::SchedCtxGuard guard;
+    ltest::wmm::ExecutionGraph::GetInstance().FreeStorage(addr);
+  }
+}
+
+// The generated hooks carry value bits as uint64_t. The suffix determines the
+// type used for the atomic operation, and the caller truncates the result.
 extern "C" uint64_t __ltest_wmm_load_i8(void* addr, int order) {
   return static_cast<uint64_t>(LoadImpl<int8_t>(addr, order));
 }
@@ -236,51 +246,6 @@ extern "C" uint64_t __ltest_wmm_load_i64(void* addr, int order) {
   return static_cast<uint64_t>(LoadImpl<int64_t>(addr, order));
 }
 
-extern "C" int __ltest_wmm_load_candidates_i1(void* addr, int order) {
-  return LoadCandidatesImpl<bool>(addr, order);
-}
-
-extern "C" int __ltest_wmm_load_candidates_i8(void* addr, int order) {
-  return LoadCandidatesImpl<int8_t>(addr, order);
-}
-
-extern "C" int __ltest_wmm_load_candidates_i16(void* addr, int order) {
-  return LoadCandidatesImpl<int16_t>(addr, order);
-}
-
-extern "C" int __ltest_wmm_load_candidates_i32(void* addr, int order) {
-  return LoadCandidatesImpl<int32_t>(addr, order);
-}
-
-extern "C" int __ltest_wmm_load_candidates_i64(void* addr, int order) {
-  return LoadCandidatesImpl<int64_t>(addr, order);
-}
-
-extern "C" bool __ltest_wmm_load_apply_i1(int choice_index) {
-  return ApplyLoadImpl<bool>(choice_index);
-}
-
-extern "C" int8_t __ltest_wmm_load_apply_i8(int choice_index) {
-  return ApplyLoadImpl<int8_t>(choice_index);
-}
-
-extern "C" int16_t __ltest_wmm_load_apply_i16(int choice_index) {
-  return ApplyLoadImpl<int16_t>(choice_index);
-}
-
-extern "C" int32_t __ltest_wmm_load_apply_i32(int choice_index) {
-  return ApplyLoadImpl<int32_t>(choice_index);
-}
-
-extern "C" int64_t __ltest_wmm_load_apply_i64(int choice_index) {
-  return ApplyLoadImpl<int64_t>(choice_index);
-}
-
-
-extern "C" void __ltest_wmm_store_i1(void* addr, int order, uint64_t value) {
-  StoreImpl<bool>(addr, order, static_cast<bool>(value));
-}
-
 extern "C" void __ltest_wmm_store_i8(void* addr, int order, uint64_t value) {
   StoreImpl<int8_t>(addr, order, static_cast<int8_t>(value));
 }
@@ -295,14 +260,6 @@ extern "C" void __ltest_wmm_store_i32(void* addr, int order, uint64_t value) {
 
 extern "C" void __ltest_wmm_store_i64(void* addr, int order, uint64_t value) {
   StoreImpl<int64_t>(addr, order, static_cast<int64_t>(value));
-}
-
-extern "C" uint64_t __ltest_wmm_cmpxchg_i1(
-    void* addr, void* expected, uint64_t desired, int success_order,
-    int failure_order, uint64_t is_weak) {
-  return CmpXchgImpl<bool>(
-      addr, expected, static_cast<bool>(desired), success_order, failure_order,
-      static_cast<bool>(is_weak));
 }
 
 extern "C" uint64_t __ltest_wmm_cmpxchg_i8(

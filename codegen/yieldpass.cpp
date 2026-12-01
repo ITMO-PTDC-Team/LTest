@@ -3,18 +3,26 @@
 #include <string>
 
 #include "../runtime/include/wmm_runtime.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/Twine.h"
+#include "llvm/Analysis/MemoryBuiltins.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Pass.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Passes/PassPlugin.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include "mainreplacerpass.h"
 
 using namespace llvm;
@@ -147,7 +155,7 @@ struct YieldInserter {
 
   void InsertYields(Function &F, const FunIndex &index) {
     auto name = F.getName();
-    if (visited.find(name) != visited.end() ||
+    if (F.isDeclaration() || visited.find(name) != visited.end() ||
         atomic.find(name) != atomic.end()) {
       return;
     }
@@ -224,20 +232,28 @@ static int StdOrderFromLlvm(AtomicOrdering ordering) {
     case AtomicOrdering::SequentiallyConsistent:
       return static_cast<int>(std::memory_order_seq_cst);
     case AtomicOrdering::NotAtomic:
+      return ltest::wmm::kPlainAccess;
     case AtomicOrdering::Unordered:
     default:
       return static_cast<int>(std::memory_order_relaxed);
   }
 }
 
-static std::string TypeSuffix(Type *ty) {
+static std::string TypeSuffix(Type *ty, const Module &M) {
+  if (auto *ptr_ty = dyn_cast<PointerType>(ty)) {
+    const auto &layout = M.getDataLayout();
+    if (layout.isNonIntegralPointerType(ptr_ty)) {
+      return "";
+    }
+    // Use the same hook whether Clang represents the pointer as ptr or bits.
+    ty = layout.getIntPtrType(ptr_ty);
+  }
   if (!ty->isIntegerTy()) {
     return "";
   }
   unsigned bits = ty->getIntegerBitWidth();
   switch (bits) {
-    case 1:
-      return "i1";
+    case 1:  // LLVM i1 values occupy a byte in memory.
     case 8:
       return "i8";
     case 16:
@@ -251,22 +267,36 @@ static std::string TypeSuffix(Type *ty) {
   }
 }
 
-static bool IsSupportedType(Type *ty) {
-  return !TypeSuffix(ty).empty();
+static bool IsSupportedType(Type *ty, const Module &M) {
+  return !TypeSuffix(ty, M).empty();
+}
+
+static Value *ToRuntimeValue(Builder &B, Value *value) {
+  if (value->getType()->isPointerTy()) {
+    return B.CreatePtrToInt(value, B.getInt64Ty());
+  }
+  return B.CreateZExt(value, B.getInt64Ty());
+}
+
+static Value *FromRuntimeValue(Builder &B, Value *value, Type *ty) {
+  if (ty->isPointerTy()) {
+    return B.CreateIntToPtr(value, ty);
+  }
+  return B.CreateTrunc(value, ty);
 }
 
 // Pass value bits and flags as i64 to avoid target-specific extension attributes.
 // Zero-extend inputs and truncate results to the original LLVM type.
 static FunctionCallee GetLoadCallee(Module &M, Type *val_ty) {
   auto &ctx = M.getContext();
-  return M.getOrInsertFunction("__ltest_wmm_load_" + TypeSuffix(val_ty),
+  return M.getOrInsertFunction("__ltest_wmm_load_" + TypeSuffix(val_ty, M),
                                Type::getInt64Ty(ctx), PointerType::get(ctx, 0),
                                Type::getInt32Ty(ctx));
 }
 
 static FunctionCallee GetStoreCallee(Module &M, Type *val_ty) {
   auto &ctx = M.getContext();
-  return M.getOrInsertFunction("__ltest_wmm_store_" + TypeSuffix(val_ty),
+  return M.getOrInsertFunction("__ltest_wmm_store_" + TypeSuffix(val_ty, M),
                                Type::getVoidTy(ctx), PointerType::get(ctx, 0),
                                Type::getInt32Ty(ctx), Type::getInt64Ty(ctx));
 }
@@ -275,13 +305,13 @@ static Value *CreateCmpXchgCall(IRBuilder<> &B, Module &M, Value *addr,
                                Value *expected, Value *desired,
                                Value *success_order, Value *failure_order,
                                bool is_weak) {
-  auto name = "__ltest_wmm_cmpxchg_" + TypeSuffix(desired->getType());
+  auto name = "__ltest_wmm_cmpxchg_" + TypeSuffix(desired->getType(), M);
   auto *ptr = B.getPtrTy();
   auto *i32 = B.getInt32Ty();
   auto *i64 = B.getInt64Ty();
   auto callee = M.getOrInsertFunction(name, i64, ptr, ptr, i64, i32, i32, i64);
   auto *result = B.CreateCall(
-      callee, {addr, expected, B.CreateZExt(desired, i64), success_order,
+      callee, {addr, expected, ToRuntimeValue(B, desired), success_order,
                failure_order, B.getInt64(is_weak)});
   return B.CreateTrunc(result, B.getInt1Ty());
 }
@@ -302,6 +332,22 @@ static Value *ToVoidPtr(IRBuilder<> &B, Value *ptr) {
     return ptr;
   }
   return B.CreateBitCast(ptr, i8ptr);
+}
+
+enum class StdAtomicOp { None, Load, Store, WeakCas, StrongCas };
+
+static StdAtomicOp GetStdAtomicOp(const Function &F) {
+  const auto demangled = demangle(F.getName());
+  const auto name = StringRef(demangled).split('(').first;
+  if (F.isVarArg() || !name.contains("std::") ||
+      !name.contains("atomic")) {
+    return StdAtomicOp::None;
+  }
+  if (name.contains("compare_exchange_weak")) return StdAtomicOp::WeakCas;
+  if (name.contains("compare_exchange_strong")) return StdAtomicOp::StrongCas;
+  if (name.contains("load")) return StdAtomicOp::Load;
+  if (name.contains("store")) return StdAtomicOp::Store;
+  return StdAtomicOp::None;
 }
 
 static bool IsAtomicWrapper(const CallBase &call) {
@@ -331,9 +377,15 @@ static void InlineAtomicWrapper(CallBase &call,
 struct WmmAtomicInserter {
   explicit WmmAtomicInserter(Module &M) : M(M) {}
 
-  void Run(const FunIndex &index) {
+  void Run() {
+    for (const auto &F : M) {
+      auto op = GetStdAtomicOp(F);
+      if (op != StdAtomicOp::None) {
+        atomic_ops[&F] = op;
+      }
+    }
     for (auto &F : M) {
-      if (HasAttribute(index, F.getName(), nonatomic_attr)) {
+      if (!F.isDeclaration()) {
         InstrumentFunction(F);
       }
     }
@@ -363,45 +415,47 @@ struct WmmAtomicInserter {
         InstrumentCmpXchg(CX);
       } else if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
         InstrumentRmw(RMW);
-      } else if (auto *CI = dyn_cast<CallInst>(&I)) {
-        InstrumentStdAtomicCall(CI);
+      } else if (auto *call = dyn_cast<CallInst>(&I)) {
+        auto *callee = dyn_cast<Function>(
+            call->getCalledOperand()->stripPointerCastsAndAliases());
+        auto op = atomic_ops.lookup(callee);
+        if (op != StdAtomicOp::None &&
+            call->getFunctionType() == callee->getFunctionType()) {
+          InstrumentStdAtomicCall(call, op);
+        }
       }
     }
   }
 
   void InstrumentLoad(LoadInst *LI) {
     auto *val_ty = LI->getType();
-    if (!LI->isAtomic() || !IsSupportedType(val_ty)) {
+    if (!IsSupportedType(val_ty, M) || LI->getPointerAddressSpace() != 0 ||
+        (!LI->isAtomic() && LI->isVolatile())) {
       return;
     }
 
     IRBuilder<> B(LI);
     auto *order = B.getInt32(StdOrderFromLlvm(LI->getOrdering()));
-    auto *addr = ToVoidPtr(B, LI->getPointerOperand());
-    auto *call = B.CreateCall(GetLoadCallee(M, val_ty), {addr, order});
-
-    LI->replaceAllUsesWith(B.CreateTrunc(call, val_ty));
+    ReplaceLoad(B, LI, LI->getPointerOperand(), order);
     LI->eraseFromParent();
   }
 
   void InstrumentStore(StoreInst *SI) {
     auto *val_ty = SI->getValueOperand()->getType();
-    if (!SI->isAtomic() || !IsSupportedType(val_ty)) {
+    if (!IsSupportedType(val_ty, M) || SI->getPointerAddressSpace() != 0 ||
+        (!SI->isAtomic() && SI->isVolatile())) {
       return;
     }
 
     IRBuilder<> B(SI);
     auto *order = B.getInt32(StdOrderFromLlvm(SI->getOrdering()));
-    auto *addr = ToVoidPtr(B, SI->getPointerOperand());
-    auto *value = B.CreateZExt(SI->getValueOperand(), B.getInt64Ty());
-    auto callee = GetStoreCallee(M, val_ty);
-    B.CreateCall(callee, {addr, order, value});
+    CreateStore(B, SI->getPointerOperand(), order, SI->getValueOperand());
     SI->eraseFromParent();
   }
 
   void InstrumentCmpXchg(AtomicCmpXchgInst *CX) {
     auto *val_ty = CX->getCompareOperand()->getType();
-    if (!IsSupportedType(val_ty)) {
+    if (!IsSupportedType(val_ty, M)) {
       return;
     }
 
@@ -429,7 +483,7 @@ struct WmmAtomicInserter {
 
   void InstrumentRmw(AtomicRMWInst *RMW) {
     auto *val_ty = RMW->getType();
-    if (!IsSupportedType(val_ty) || val_ty->isIntegerTy(1)) {
+    if (!IsSupportedType(val_ty, M) || val_ty->isIntegerTy(1)) {
       return;
     }
 
@@ -473,92 +527,92 @@ struct WmmAtomicInserter {
     auto *addr = ToVoidPtr(B, RMW->getPointerOperand());
     auto *order = B.getInt32(StdOrderFromLlvm(RMW->getOrdering()));
     auto *i64 = B.getInt64Ty();
-    auto callee = M.getOrInsertFunction("__ltest_wmm_rmw_" + TypeSuffix(val_ty),
-                                       i64, B.getPtrTy(), B.getInt32Ty(),
-                                       B.getInt32Ty(), i64);
-    auto *operand = B.CreateZExt(RMW->getValOperand(), i64);
+    auto callee =
+        M.getOrInsertFunction("__ltest_wmm_rmw_" + TypeSuffix(val_ty, M), i64,
+                              B.getPtrTy(), B.getInt32Ty(), B.getInt32Ty(), i64);
+    auto *operand = ToRuntimeValue(B, RMW->getValOperand());
     auto *call = B.CreateCall(
         callee, {addr, order, B.getInt32(static_cast<int>(op)), operand});
-    RMW->replaceAllUsesWith(B.CreateTrunc(call, val_ty));
+    RMW->replaceAllUsesWith(FromRuntimeValue(B, call, val_ty));
     RMW->eraseFromParent();
   }
 
-  void InstrumentStdAtomicCall(CallInst *CI) {
-    auto *CF = CI->getCalledFunction();
-    if (!CF) {
-      return;
-    }
-    auto name = CF->getName();
-    if (!name.contains("atomic")) {
-      return;
-    }
+  void InstrumentStdAtomicCall(CallInst *CI, StdAtomicOp op) {
+    IRBuilder<> B(CI);
+    const auto args = CI->arg_size();
+    auto get_address = [&](unsigned min_args, unsigned max_args) -> Value * {
+      if (args < min_args || args > max_args) {
+        const auto *callee =
+            CI->getCalledOperand()->stripPointerCastsAndAliases();
+        M.getContext().emitError(
+            CI, "LTest WMM: '" + Twine(demangle(callee->getName())) +
+                    "' expects " + Twine(min_args) + " to " + Twine(max_args) +
+                    " arguments, got " + Twine(args));
+        return nullptr;
+      }
+      auto *addr = CI->getArgOperand(0);
+      return addr->getType() == B.getPtrTy() ? addr : nullptr;
+    };
+    auto *seq_cst = B.getInt32(static_cast<int>(std::memory_order_seq_cst));
 
-    if (name.contains("load")) {
+    if (op == StdAtomicOp::Load) {
       auto *val_ty = CI->getType();
-      if (CI->arg_empty() || !IsSupportedType(val_ty)) {
+      if (!IsSupportedType(val_ty, M)) return;
+      auto *addr = get_address(1, 2);
+      if (!addr) return;
+      auto *order = args == 2 ? CI->getArgOperand(1) : seq_cst;
+      if (order->getType() != B.getInt32Ty()) {
         return;
       }
-      IRBuilder<> B(CI);
-      auto *addr = ToVoidPtr(B, CI->getArgOperand(0));
-      auto *order =
-          CI->arg_size() >= 2
-              ? CI->getArgOperand(1)
-              : B.getInt32(static_cast<int>(std::memory_order_seq_cst));
-      auto *call = B.CreateCall(GetLoadCallee(M, val_ty), {addr, order});
-      CI->replaceAllUsesWith(B.CreateTrunc(call, val_ty));
-      CI->eraseFromParent();
-      return;
-    }
-
-    if (name.contains("store")) {
-      if (CI->arg_size() < 2) {
-        return;
-      }
-      auto *addr = CI->getArgOperand(0);
+      ReplaceLoad(B, CI, addr, order);
+    } else if (op == StdAtomicOp::Store) {
+      if (!CI->getType()->isVoidTy()) return;
+      auto *addr = get_address(2, 3);
+      if (!addr) return;
       auto *value = CI->getArgOperand(1);
-      auto *val_ty = value->getType();
-      if (!IsSupportedType(val_ty)) {
+      auto *order = args == 3 ? CI->getArgOperand(2) : seq_cst;
+      if (!IsSupportedType(value->getType(), M) ||
+          order->getType() != B.getInt32Ty()) {
         return;
       }
-      IRBuilder<> B(CI);
-      auto *order =
-          CI->arg_size() >= 3
-              ? CI->getArgOperand(2)
-              : B.getInt32(static_cast<int>(std::memory_order_seq_cst));
-      B.CreateCall(GetStoreCallee(M, val_ty),
-                   {ToVoidPtr(B, addr), order,
-                    B.CreateZExt(value, B.getInt64Ty())});
-      CI->eraseFromParent();
-      return;
-    }
-
-    const bool is_weak = name.contains("compare_exchange_weak");
-    if (is_weak || name.contains("compare_exchange_strong")) {
-      if (CI->arg_size() < 4 || !CI->getType()->isIntegerTy(1)) {
-        return;
-      }
-      auto *addr = CI->getArgOperand(0);
+      CreateStore(B, addr, order, value);
+    } else {
+      if (!CI->getType()->isIntegerTy(1)) return;
+      auto *addr = get_address(3, 5);
+      if (!addr) return;
       auto *expected_ptr = CI->getArgOperand(1);
       auto *desired = CI->getArgOperand(2);
-      auto *order_success = CI->getArgOperand(3);
-      auto *val_ty = desired->getType();
-      if (!IsSupportedType(val_ty)) {
+      auto *order_success = args >= 4 ? CI->getArgOperand(3) : seq_cst;
+      if (expected_ptr->getType() != B.getPtrTy() ||
+          !IsSupportedType(desired->getType(), M) ||
+          order_success->getType() != B.getInt32Ty() ||
+          (args == 5 && CI->getArgOperand(4)->getType() != B.getInt32Ty())) {
         return;
       }
-
-      IRBuilder<> B(CI);
-      auto *order_failure = CI->arg_size() >= 5
-                                ? CI->getArgOperand(4)
-                                : CmpXchgFailureOrder(B, order_success);
-      auto *success = CreateCmpXchgCall(
-          B, M, ToVoidPtr(B, addr), ToVoidPtr(B, expected_ptr), desired,
-          order_success, order_failure, is_weak);
+      auto *order_failure = args == 5 ? CI->getArgOperand(4)
+                                     : CmpXchgFailureOrder(B, order_success);
+      auto *success = CreateCmpXchgCall(B, M, addr, expected_ptr, desired,
+                                        order_success, order_failure,
+                                        op == StdAtomicOp::WeakCas);
       CI->replaceAllUsesWith(success);
-      CI->eraseFromParent();
     }
+    CI->eraseFromParent();
+  }
+
+  void ReplaceLoad(IRBuilder<> &B, Instruction *I, Value *addr, Value *order) {
+    auto *ty = I->getType();
+    auto *call =
+        B.CreateCall(GetLoadCallee(M, ty), {ToVoidPtr(B, addr), order});
+    I->replaceAllUsesWith(FromRuntimeValue(B, call, ty));
+  }
+
+  void CreateStore(IRBuilder<> &B, Value *addr, Value *order, Value *value) {
+    B.CreateCall(GetStoreCallee(M, value->getType()),
+                 {ToVoidPtr(B, addr), order, ToRuntimeValue(B, value)});
   }
 
   Module &M;
+  DenseMap<const Function *, StdAtomicOp> atomic_ops;
 };
 
 namespace {
@@ -568,12 +622,69 @@ struct YieldInsertPass final : public PassInfoMixin<YieldInsertPass> {
     auto fun_index = CreateFunIndex(M);
 
     WmmAtomicInserter wmm{M};
-    wmm.Run(fun_index);
+    wmm.Run();
 
     YieldInserter gen{M};
     gen.Run(fun_index);
     return PreservedAnalyses::none();
   };
+};
+
+struct WmmStoragePass final : public PassInfoMixin<WmmStoragePass> {
+  static bool isRequired() { return true; }
+
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+    auto &M = *F.getParent();
+    auto *ptr_ty = PointerType::getUnqual(M.getContext());
+    const auto &TLI = AM.getResult<TargetLibraryAnalysis>(F);
+    ObjectSizeOffsetEvaluator sizes(M.getDataLayout(), &TLI, M.getContext());
+    SmallVector<AllocaInst *, 8> stack_slots;
+    SmallPtrSet<const Value *, 8> with_lifetime;
+    SmallVector<Instruction *, 16> starts;
+
+    for (auto &I : instructions(F)) {
+      if (auto *slot = dyn_cast<AllocaInst>(&I);
+          slot && slot->getType() == ptr_ty && !isAllocaPromotable(slot)) {
+        stack_slots.push_back(slot);
+      } else if (auto *marker = dyn_cast<IntrinsicInst>(&I);
+                 marker && marker->getIntrinsicID() == Intrinsic::lifetime_start) {
+        auto *addr = marker->getArgOperand(1);
+        auto *slot = dyn_cast<AllocaInst>(getUnderlyingObject(addr));
+        if (addr->getType() == ptr_ty && slot && !isAllocaPromotable(slot)) {
+          with_lifetime.insert(slot);
+          starts.push_back(marker);
+        }
+      }
+    }
+
+    for (auto *slot : stack_slots) {
+      if (!with_lifetime.contains(slot)) {
+        starts.push_back(slot);
+      }
+    }
+    for (auto *start : starts) {
+      IRBuilder<> B(start->getNextNode());
+      Value *addr = start;
+      Value *size = nullptr;
+      if (auto *marker = dyn_cast<IntrinsicInst>(start)) {
+        addr = marker->getArgOperand(1);
+        size = marker->getArgOperand(0);
+        if (cast<ConstantInt>(size)->isMinusOne()) {
+          size = nullptr;
+        }
+      }
+      if (!size) {
+        size = sizes.compute(addr).Size;
+      }
+      if (size) {
+        auto hook = M.getOrInsertFunction("__ltest_begin_storage_lifetime",
+                                          B.getVoidTy(), ptr_ty, B.getInt64Ty());
+        B.CreateCall(hook, {addr, B.CreateZExtOrTrunc(size, B.getInt64Ty())});
+      }
+    }
+
+    return PreservedAnalyses::none();
+  }
 };
 
 }  // namespace
@@ -594,12 +705,16 @@ llvmGetPassPluginInfo() {
                   }
                   return false;
                 });
-            PB.registerPipelineStartEPCallback(
-                [](ModulePassManager &MPM, OptimizationLevel Level) {
-                  MPM.addPass(YieldInsertPass());
 #if defined(LTEST_EXTERNAL_LAUNCH)
+            PB.registerPipelineStartEPCallback(
+                [](ModulePassManager &MPM, OptimizationLevel) {
                   MPM.addPass(MainReplacerPass());
+                });
 #endif
+            PB.registerOptimizerLastEPCallback(
+                [](ModulePassManager &MPM, OptimizationLevel) {
+                  MPM.addPass(YieldInsertPass());
+                  MPM.addPass(createModuleToFunctionPassAdaptor(WmmStoragePass()));
                 });
           }};
 }

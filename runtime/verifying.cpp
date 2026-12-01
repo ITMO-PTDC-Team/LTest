@@ -126,7 +126,6 @@ int RunStrategyRounds(const Opts& opts, Strategy& strategy,
       return RunForkAttempt(request, c_seed, [&] {
         // Auxiliary attempts are reported by the parent. Their child-local
         // typed histories/checkers are discarded when the worker exits.
-        SetActiveStrategy(&strategy);
         strategy.StartNextRound(custom);
         run();
       });

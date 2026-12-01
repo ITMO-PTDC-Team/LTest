@@ -131,7 +131,7 @@ struct Strategy {
   void SetAllowNewTasks(bool v) { allow_new_tasks_ = v; }
   bool AllowNewTasks() const { return allow_new_tasks_; }
 
-  virtual ~Strategy() = default;
+  virtual ~Strategy();
 
   // Sets the custom round during StartNextRound().
   virtual void SetCustomRound(const CustomRound& custom_round) = 0;
@@ -171,11 +171,7 @@ struct Strategy {
   // than `round_schedule[thread]` or the same index if the task is not finished
   virtual int GetNextTaskInThread(int thread_index) const = 0;
 
-  void ResetWmmGraph(int threads_count) {
-    if (ltest::wmm::wmm_enabled) {
-      wmm_graph.Reset(threads_count);
-    }
-  }
+  void ResetWmmGraph(int threads_count);
 
   // when generated round is explored this vector stores indexes of tasks
   // that will be invoked next in each thread
@@ -185,8 +181,6 @@ struct Strategy {
   bool allow_new_tasks_ = true;
 };
 
-// Active strategy context for wmm choice
-void SetActiveStrategy(Strategy* strategy);
 Strategy* GetActiveStrategy();
 
 template <typename TargetObj, StrategyTaskVerifier Verifier>

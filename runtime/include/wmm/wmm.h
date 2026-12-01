@@ -1,7 +1,13 @@
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
 #include <iostream>
+#include <map>
+#include <optional>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../logger.h"
@@ -19,31 +25,77 @@ class ExecutionGraph {
   ExecutionGraph(ExecutionGraph&&) = delete;
   ExecutionGraph& operator=(ExecutionGraph&&) = delete;
 
-  static ExecutionGraph& GetInstance() {
-    static ExecutionGraph instance;  // Thread-safe in C++11 and later
-    return instance;
-  }
+  static ExecutionGraph& GetInstance();
 
   void Seed(unsigned seed) { graph.Seed(seed); }
 
   // Empties graph events and sets new number of threads.
-  void Reset(int nThreads) {
-    log() << "Reset Graph: threads=" << nThreads << "\n";
+  void Reset(int nThreads);
 
-    locationByAddr.clear();
+  std::optional<int> FindLocation(void* addr, size_t size) const {
+    auto it = locationByAddr.find(reinterpret_cast<uintptr_t>(addr));
+    if (it == locationByAddr.end() || it->second.size != size) {
+      return std::nullopt;
+    }
+    return it->second.id;
+  }
 
-    graph.Reset(nThreads);
-    graph.Print(log());
+  void ForgetStorage(uintptr_t addr, uint64_t size) {
+    auto first = locationByAddr.lower_bound(addr);
+    auto last = first;
+    while (last != locationByAddr.end() && last->first - addr < size) {
+      ++last;
+    }
+    locationByAddr.erase(first, last);
+  }
+
+  void FreeStorage(void* addr) {
+    const auto start = reinterpret_cast<uintptr_t>(addr);
+    auto it = heapSizes.find(start);
+    if (it != heapSizes.end()) {
+      ForgetStorage(start, it->second);
+      heapSizes.erase(it);
+    }
+  }
+
+  void AllocateStorage(void* addr, uint64_t size, void* previous) {
+    const auto start = reinterpret_cast<uintptr_t>(addr);
+    const auto old = reinterpret_cast<uintptr_t>(previous);
+    auto it = heapSizes.find(old);
+    if (it == heapSizes.end()) {
+      if (start != old) {
+        ForgetStorage(start, size);
+      }
+    } else {
+      const auto oldSize = it->second;
+      const auto retained = std::min(oldSize, size);
+      if (start != old) {
+        ForgetStorage(start, size);
+        // Relocate the mappings for the bytes kept by realloc.
+        auto loc = locationByAddr.lower_bound(old);
+        while (loc != locationByAddr.end() && loc->first - old < retained) {
+          auto field = locationByAddr.extract(loc++);
+          field.key() = start + (field.key() - old);
+          locationByAddr.insert(std::move(field));
+        }
+      } else {
+        ForgetStorage(start + retained, size - retained);
+      }
+      ForgetStorage(old + retained, oldSize - retained);
+      heapSizes.erase(it);
+    }
+    heapSizes[start] = size;
   }
 
   template <class T>
   int GetOrRegisterLocation(void* addr, T readInitialValue) {
-    auto it = locationByAddr.find(addr);
-    if (it != locationByAddr.end()) {
-      return it->second;
+    constexpr size_t size = sizeof(std::invoke_result_t<T>);
+    if (auto location = FindLocation(addr, size)) {
+      return *location;
     }
     EventId locationId = graph.AddInitialWriteEvent(readInitialValue());
-    locationByAddr.emplace(addr, locationId);
+    const auto key = reinterpret_cast<uintptr_t>(addr);
+    locationByAddr.insert_or_assign(key, Location{locationId, size});
     return locationId;
   }
 
@@ -117,7 +169,12 @@ class ExecutionGraph {
   ExecutionGraph() = default;
   ~ExecutionGraph() = default;
 
-  std::unordered_map<void*, int> locationByAddr;
+  struct Location {
+    int id;
+    size_t size;
+  };
+  std::map<uintptr_t, Location> locationByAddr;
+  std::unordered_map<uintptr_t, uint64_t> heapSizes;
   Graph graph;
 };
 

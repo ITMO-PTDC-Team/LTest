@@ -32,6 +32,16 @@ class ExecutionGraph {
   // Empties graph events and sets new number of threads.
   void Reset(int nThreads);
 
+  void OnThreadCreated(int parentThreadId, int childThreadId) {
+    SchedCtxGuard guard;
+    graph.OnThreadCreated(parentThreadId, childThreadId);
+  }
+
+  void OnThreadJoined(int threadId, int joinedThreadId) {
+    SchedCtxGuard guard;
+    graph.OnThreadJoined(threadId, joinedThreadId);
+  }
+
   std::optional<int> FindLocation(void* addr, size_t size) const {
     auto it = locationByAddr.find(reinterpret_cast<uintptr_t>(addr));
     if (it == locationByAddr.end() || it->second.size != size) {

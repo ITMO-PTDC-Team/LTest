@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <utility>
 
 #include "pick_strategy.h"
@@ -8,7 +9,7 @@ namespace ltest {
 
 struct RoundRobinSharedState : StrategySharedState<RoundRobinSharedState> {
   size_t next_task = 0;
-  size_t next_candidate = 0;
+  wmm::EventId last_write_tried = -1;
 };
 
 template <typename TargetObj, StrategyTaskVerifier Verifier>
@@ -63,7 +64,14 @@ struct RoundRobinStrategy : PickStrategy<TargetObj, Verifier> {
   }
 
   size_t ChooseReadCandidate(std::span<wmm::Event* const> candidates) override {
-    return this->GetSharedState().next_candidate++ % candidates.size();
+    auto& last = this->GetSharedState().last_write_tried;
+    // Visit later writes first, then wrap to the earliest remaining write.
+    auto next = std::ranges::min_element(
+        candidates, {}, [last](const auto* write) {
+          return std::pair{write->id <= last, write->id};
+        });
+    last = (*next)->id;
+    return next - candidates.begin();
   }
 
   size_t& next_task = this->GetSharedState().next_task;

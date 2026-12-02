@@ -3,10 +3,8 @@
 #include <string>
 
 #include "../runtime/include/wmm_runtime.h"
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/Twine.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -60,6 +58,12 @@ bool HasAttribute(const FunIndex &index, const StringRef name,
   return index.find({attr, name}) != index.end();
 }
 
+static bool HasAtomicOperationName(StringRef name) {
+  return name.contains("atomic") &&
+         (name.contains("load") || name.contains("store") ||
+          name.contains("exchange") || name.contains("fetch_"));
+}
+
 struct YieldInserter {
   YieldInserter(Module &M) : M(M) {
     CoroYieldF = M.getOrInsertFunction(
@@ -106,17 +110,7 @@ struct YieldInserter {
     }
 
     const auto name = fun->getName();
-    if (name.starts_with("__ltest_wmm_")) {
-      return true;
-    }
-    const bool is_atomic_name = name.contains("atomic");
-    if (!is_atomic_name) {
-      return false;
-    }
-
-    return name.contains("load") || name.contains("store") ||
-           name.contains("exchange") || name.contains("compare_exchange") ||
-           name.contains("fetch_");
+    return name.starts_with("__ltest_wmm_") || HasAtomicOperationName(name);
   }
 
   bool NeedInterrupt(Instruction *insn, const FunIndex &index) {
@@ -316,16 +310,6 @@ static Value *CreateCmpXchgCall(IRBuilder<> &B, Module &M, Value *addr,
   return B.CreateTrunc(result, B.getInt1Ty());
 }
 
-static Value *CmpXchgFailureOrder(IRBuilder<> &B, Value *order) {
-  auto *release = B.getInt32(static_cast<int>(std::memory_order_release));
-  auto *relaxed = B.getInt32(static_cast<int>(std::memory_order_relaxed));
-  auto *acq_rel = B.getInt32(static_cast<int>(std::memory_order_acq_rel));
-  auto *acquire = B.getInt32(static_cast<int>(std::memory_order_acquire));
-  auto *failure =
-      B.CreateSelect(B.CreateICmpEQ(order, release), relaxed, order);
-  return B.CreateSelect(B.CreateICmpEQ(order, acq_rel), acquire, failure);
-}
-
 static Value *ToVoidPtr(IRBuilder<> &B, Value *ptr) {
   auto *i8ptr = PointerType::get(B.getContext(), 0);
   if (ptr->getType() == i8ptr) {
@@ -334,26 +318,20 @@ static Value *ToVoidPtr(IRBuilder<> &B, Value *ptr) {
   return B.CreateBitCast(ptr, i8ptr);
 }
 
-enum class StdAtomicOp { None, Load, Store, WeakCas, StrongCas };
-
-static StdAtomicOp GetStdAtomicOp(const Function &F) {
-  const auto demangled = demangle(F.getName());
-  const auto name = StringRef(demangled).split('(').first;
-  if (F.isVarArg() || !name.contains("std::") ||
-      !name.contains("atomic")) {
-    return StdAtomicOp::None;
-  }
-  if (name.contains("compare_exchange_weak")) return StdAtomicOp::WeakCas;
-  if (name.contains("compare_exchange_strong")) return StdAtomicOp::StrongCas;
-  if (name.contains("load")) return StdAtomicOp::Load;
-  if (name.contains("store")) return StdAtomicOp::Store;
-  return StdAtomicOp::None;
-}
-
 static bool IsAtomicWrapper(const CallBase &call) {
   const auto *callee = call.getCalledFunction();
-  return callee && !callee->isDeclaration() &&
-         callee->getName().contains("__atomic");
+  if (!callee || callee->isDeclaration()) {
+    return false;
+  }
+  const auto name = callee->getName();
+  if (name.contains("__atomic")) {
+    return true;
+  }
+  if (!HasAtomicOperationName(name)) {
+    return false;
+  }
+  const auto demangled = demangle(name);
+  return StringRef(demangled).split('(').first.contains("std::");
 }
 
 static void InlineAtomicWrapper(CallBase &call,
@@ -378,10 +356,9 @@ struct WmmAtomicInserter {
   explicit WmmAtomicInserter(Module &M) : M(M) {}
 
   void Run() {
-    for (const auto &F : M) {
-      auto op = GetStdAtomicOp(F);
-      if (op != StdAtomicOp::None) {
-        atomic_ops[&F] = op;
+    for (auto &F : M) {
+      if (!F.isDeclaration()) {
+        InlineAtomicWrappers(F);
       }
     }
     for (auto &F : M) {
@@ -392,7 +369,7 @@ struct WmmAtomicInserter {
   }
 
  private:
-  void InstrumentFunction(Function &F) {
+  void InlineAtomicWrappers(Function &F) {
     // Inlining can split blocks and expose new atomic instructions.
     SmallVector<CallBase *, 8> wrappers;
     for (auto &I : instructions(F)) {
@@ -405,7 +382,9 @@ struct WmmAtomicInserter {
     for (auto *call : wrappers) {
       InlineAtomicWrapper(*call, active);
     }
+  }
 
+  void InstrumentFunction(Function &F) {
     for (auto &I : make_early_inc_range(instructions(F))) {
       if (auto *LI = dyn_cast<LoadInst>(&I)) {
         InstrumentLoad(LI);
@@ -415,14 +394,6 @@ struct WmmAtomicInserter {
         InstrumentCmpXchg(CX);
       } else if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
         InstrumentRmw(RMW);
-      } else if (auto *call = dyn_cast<CallInst>(&I)) {
-        auto *callee = dyn_cast<Function>(
-            call->getCalledOperand()->stripPointerCastsAndAliases());
-        auto op = atomic_ops.lookup(callee);
-        if (op != StdAtomicOp::None &&
-            call->getFunctionType() == callee->getFunctionType()) {
-          InstrumentStdAtomicCall(call, op);
-        }
       }
     }
   }
@@ -537,68 +508,6 @@ struct WmmAtomicInserter {
     RMW->eraseFromParent();
   }
 
-  void InstrumentStdAtomicCall(CallInst *CI, StdAtomicOp op) {
-    IRBuilder<> B(CI);
-    const auto args = CI->arg_size();
-    auto get_address = [&](unsigned min_args, unsigned max_args) -> Value * {
-      if (args < min_args || args > max_args) {
-        const auto *callee =
-            CI->getCalledOperand()->stripPointerCastsAndAliases();
-        M.getContext().emitError(
-            CI, "LTest WMM: '" + Twine(demangle(callee->getName())) +
-                    "' expects " + Twine(min_args) + " to " + Twine(max_args) +
-                    " arguments, got " + Twine(args));
-        return nullptr;
-      }
-      auto *addr = CI->getArgOperand(0);
-      return addr->getType() == B.getPtrTy() ? addr : nullptr;
-    };
-    auto *seq_cst = B.getInt32(static_cast<int>(std::memory_order_seq_cst));
-
-    if (op == StdAtomicOp::Load) {
-      auto *val_ty = CI->getType();
-      if (!IsSupportedType(val_ty, M)) return;
-      auto *addr = get_address(1, 2);
-      if (!addr) return;
-      auto *order = args == 2 ? CI->getArgOperand(1) : seq_cst;
-      if (order->getType() != B.getInt32Ty()) {
-        return;
-      }
-      ReplaceLoad(B, CI, addr, order);
-    } else if (op == StdAtomicOp::Store) {
-      if (!CI->getType()->isVoidTy()) return;
-      auto *addr = get_address(2, 3);
-      if (!addr) return;
-      auto *value = CI->getArgOperand(1);
-      auto *order = args == 3 ? CI->getArgOperand(2) : seq_cst;
-      if (!IsSupportedType(value->getType(), M) ||
-          order->getType() != B.getInt32Ty()) {
-        return;
-      }
-      CreateStore(B, addr, order, value);
-    } else {
-      if (!CI->getType()->isIntegerTy(1)) return;
-      auto *addr = get_address(3, 5);
-      if (!addr) return;
-      auto *expected_ptr = CI->getArgOperand(1);
-      auto *desired = CI->getArgOperand(2);
-      auto *order_success = args >= 4 ? CI->getArgOperand(3) : seq_cst;
-      if (expected_ptr->getType() != B.getPtrTy() ||
-          !IsSupportedType(desired->getType(), M) ||
-          order_success->getType() != B.getInt32Ty() ||
-          (args == 5 && CI->getArgOperand(4)->getType() != B.getInt32Ty())) {
-        return;
-      }
-      auto *order_failure = args == 5 ? CI->getArgOperand(4)
-                                     : CmpXchgFailureOrder(B, order_success);
-      auto *success = CreateCmpXchgCall(B, M, addr, expected_ptr, desired,
-                                        order_success, order_failure,
-                                        op == StdAtomicOp::WeakCas);
-      CI->replaceAllUsesWith(success);
-    }
-    CI->eraseFromParent();
-  }
-
   void ReplaceLoad(IRBuilder<> &B, Instruction *I, Value *addr, Value *order) {
     auto *ty = I->getType();
     auto *call =
@@ -612,7 +521,6 @@ struct WmmAtomicInserter {
   }
 
   Module &M;
-  DenseMap<const Function *, StdAtomicOp> atomic_ops;
 };
 
 namespace {

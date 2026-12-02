@@ -34,6 +34,33 @@ class Graph {
     InitThreads(nThreads);
   }
 
+  void OnThreadCreated(int parentThreadId, int childThreadId) {
+    assert(!inSnapshotMode);
+    assert(parentThreadId >= 0 && parentThreadId < nThreads);
+    assert(childThreadId == nThreads);
+
+    ++nThreads;
+    eventsPerThread.emplace_back();
+    auto event = new DummyEvent(events.size(), nThreads, childThreadId);
+    event->clock = events[eventsPerThread[parentThreadId].back()]->clock;
+    event->clock.Increment(childThreadId);
+    events.push_back(event);
+    eventsPerThread[childThreadId].push_back(event->id);
+  }
+
+  void OnThreadJoined(int threadId, int joinedThreadId) {
+    assert(!inSnapshotMode);
+    assert(threadId >= 0 && threadId < nThreads);
+    assert(joinedThreadId >= 0 && joinedThreadId < nThreads);
+    assert(threadId != joinedThreadId);
+
+    auto joinedEvent = events[eventsPerThread[joinedThreadId].back()];
+    // Record synchronization in a new event; earlier clocks stay unchanged.
+    auto event = new DummyEvent(events.size(), nThreads, threadId);
+    CreatePoEdgeToEvent(event);
+    event->clock.UniteWith(joinedEvent->clock);
+  }
+
   // creates a read event and returns all consistent read-from candidates
   // caller is responsible for choose
   template <class T>
@@ -669,14 +696,16 @@ class Graph {
       stack.push_back({e, false});
 
       while (!stack.empty()) {
-        auto [event, considred] = stack.back();
+        auto [event, considered] = stack.back();
         EventId eventId = event->id;
 
         stack.pop_back();
-        if (considred) {
+        if (considered) {
           colors[eventId] = VISITED;
           continue;
         }
+        if (colors[eventId] == VISITED) continue;
+        colors[eventId] = IN_STACK;
         stack.push_back(
             {event,
              true});  // next time we take it out, we do not traverse its edges
@@ -686,7 +715,6 @@ class Graph {
           if (edge.type != EdgeType::MO) continue;
           if (colors[edge.to] == NOT_VISITED) {
             stack.push_back({events[edge.to], false});
-            colors[edge.to] = IN_STACK;
           } else if (colors[edge.to] == IN_STACK) {
             // cycle detected
             return false;

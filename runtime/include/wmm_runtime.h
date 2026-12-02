@@ -27,10 +27,6 @@ enum class AtomicRmwOp : int {
 extern "C" {
 #endif
 
-// strategy's choice for read candidates
-// index in [0, candidates_count)
-int __ltest_wmm_choice(int candidates_count);
-
 void __ltest_begin_storage_lifetime(void* addr, uint64_t size);
 void __ltest_heap_allocation(void* addr, uint64_t size, void* previous);
 void __ltest_heap_free(void* addr);

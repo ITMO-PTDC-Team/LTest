@@ -62,11 +62,8 @@ struct RoundRobinStrategy : PickStrategy<TargetObj, Verifier> {
     return std::nullopt;
   }
 
-  size_t ChooseCandidate(size_t candidates_count) override {
-    if (candidates_count == 0) {
-      return 0;
-    }
-    return this->GetSharedState().next_candidate++ % candidates_count;
+  size_t ChooseReadCandidate(std::span<wmm::Event* const> candidates) override {
+    return this->GetSharedState().next_candidate++ % candidates.size();
   }
 
   size_t& next_task = this->GetSharedState().next_task;

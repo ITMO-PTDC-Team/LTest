@@ -8,6 +8,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -160,9 +161,8 @@ struct Strategy {
   virtual std::vector<std::string> GetDeadlockProgressMethods(
       std::string_view wait_method) const = 0;
 
-  virtual size_t ChooseCandidate(size_t candidates_count) {
-    if (candidates_count == 0) return 0;
-    std::uniform_int_distribution<size_t> dist(0, candidates_count - 1);
+  virtual size_t ChooseReadCandidate(std::span<wmm::Event* const> candidates) {
+    std::uniform_int_distribution<size_t> dist(0, candidates.size() - 1);
     return dist(GetSharedState().choice_rng);
   }
 
@@ -180,8 +180,6 @@ struct Strategy {
       ltest::wmm::ExecutionGraph::GetInstance();
   bool allow_new_tasks_ = true;
 };
-
-Strategy* GetActiveStrategy();
 
 template <typename TargetObj, StrategyTaskVerifier Verifier>
 struct BaseStrategyWithThreads : public Strategy, OSSimulator {

@@ -5,6 +5,7 @@
 #include <map>
 #include <random>
 #include <ranges>
+#include <span>
 #include <unordered_set>
 #include <utility>
 
@@ -15,19 +16,13 @@
 
 namespace ltest::wmm {
 
+size_t ChooseReadCandidate(std::span<Event* const> candidates);
+
 class Graph {
  public:
   Graph() {}
   void Seed(unsigned seed) { gen.seed(seed); }
   ~Graph() { Clean(); }
-
-  template <class T>
-  struct ReadCandidate {
-    // тут же можно хранить различные метрики
-    Event* read_event;
-    Event* write_event;
-    T value;
-  };
 
   void Reset(int nThreads) {
     Clean();
@@ -61,40 +56,26 @@ class Graph {
     event->clock.UniteWith(joinedEvent->clock);
   }
 
-  // creates a read event and returns all consistent read-from candidates
-  // caller is responsible for choose
   template <class T>
-  std::vector<ReadCandidate<T>> GetReadFromCandidates(int location,
-                                                      int threadId,
-                                                      MemoryOrder order) {
+  T AddReadEvent(int location, int threadId, MemoryOrder order) {
     EventId eventId = events.size();
     auto event = new ReadEvent<T>(eventId, nThreads, location, threadId, order);
 
     CreatePoEdgeToEvent(event);
 
-    std::vector<ReadCandidate<T>> candidates;
-    auto readFromEvents = GetReadFromCandidatesForEvent(event);
-    for (auto writeEvent : readFromEvents) {
-      if (TryCreateRfEdgeWithCommit(writeEvent, event, false)) {
-        candidates.push_back(ReadCandidate<T>{
-            event,
-            writeEvent,
-            Event::GetWrittenValue<T>(writeEvent),
-        });
-      }
+    auto candidates = GetReadFromCandidatesForEvent(event);
+    for (auto remaining = std::span(candidates); !remaining.empty();
+         remaining = remaining.subspan(1)) {
+      const size_t index =
+          remaining.size() > 1 ? ChooseReadCandidate(remaining) : 0;
+      assert(index < remaining.size());
+      if (TryCreateRfEdge(remaining[index], event)) break;
+      std::swap(remaining.front(), remaining[index]);
     }
 
-    return candidates;
-  }
-
-  // applies chosen candidate and returns read value
-  template <class T>
-  T ApplyReadCandidate(const ReadCandidate<T>& candidate) {
-    bool ok =
-        TryCreateRfEdgeWithCommit(candidate.write_event, candidate.read_event,
-                                  true);
-    assert(ok && "Chosen read candidate must be consistent");
-    return Event::GetReadValue<T>(candidate.read_event);
+    assert(event->GetReadFromEvent() != nullptr &&
+           "Read event must have a consistent write to read from");
+    return Event::GetReadValue<T>(event);
   }
 
   template <class T>
@@ -228,13 +209,7 @@ class Graph {
   std::vector<Event*> GetShuffledReadFromCandidates(Event* event) {
     // Shuffle events to randomize the order of read-from edges
     // and allow for more non-sc behaviours
-    auto filteredEventsView =
-        events | std::views::filter([event](Event* e) {
-          return ((e->IsWrite() || e->IsModifyRMW()) &&
-                  e->location == event->location && e != event);
-        });
-    std::vector<Event*> shuffledEvents(filteredEventsView.begin(),
-                                       filteredEventsView.end());
+    auto shuffledEvents = GetReadFromCandidatesForEvent(event);
     std::ranges::shuffle(shuffledEvents, gen);
 
     return shuffledEvents;
@@ -243,12 +218,6 @@ class Graph {
   // Tries to create a read-from edge between `write` and `read` events (write
   // --rf--> read). Returns `true` if edge was created, `false` otherwise.
   bool TryCreateRfEdge(Event* write, Event* read) {
-    return TryCreateRfEdgeWithCommit(write, read, true);
-  }
-
-  // Tries to create a read-from edge. If commit is false, all changes are
-  // discarded and graph stays intact.
-  bool TryCreateRfEdgeWithCommit(Event* write, Event* read, bool commit) {
     assert(write->IsWriteOrRMW() && read->IsReadOrRMW() &&
            "Write and Read events must be of correct type");
     assert(write->location == read->location &&
@@ -332,8 +301,7 @@ class Graph {
       CreateWriteWriteCoherenceEdges(read);
     }
 
-    bool isConsistent = IsConsistent();
-    if (isConsistent && commit) {
+    if (IsConsistent()) {
       if (read->IsSeqCst() && read->IsModifyRMW()) {
         lastSeqCstWriteEvents[read->location] = read->id;
       }
@@ -344,10 +312,7 @@ class Graph {
       return true;
     }
 
-    // Non-commit or inconsistent path: rollback state.
-    log() << (isConsistent ? "Candidate accepted (no-commit)" :
-                               "Not consistent graph")
-          << ":" << "\n";
+    log() << "Not consistent graph:\n";
     Print(log());
     // removes all added edges
     log() << "Discarding snapshot" << "\n";
@@ -359,7 +324,7 @@ class Graph {
     }
     Print(log());
 
-    return isConsistent;
+    return false;
   }
 
   // ===== Methods to create general graph edges =====

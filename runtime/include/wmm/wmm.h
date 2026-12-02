@@ -109,27 +109,11 @@ class ExecutionGraph {
     return locationId;
   }
 
-  // all consistent read-from candidates for the requested load
   template <class T>
-  std::vector<typename Graph::template ReadCandidate<T>> LoadCandidates(
-      int location, int threadId, MemoryOrder order) {
-    log() << "Load candidates: loc-" << location << ", thread=" << threadId
+  T Load(int location, int threadId, MemoryOrder order) {
+    log() << "Load: loc-" << location << ", thread=" << threadId
           << ", order=" << WmmUtils::OrderToString(order) << "\n";
-    auto candidates = graph.GetReadFromCandidates<T>(location, threadId, order);
-
-    graph.Print(log());
-    return candidates;
-  }
-
-  // applies chosen candidate and returns the read value
-  template <class T>
-  T ApplyReadCandidate(
-      const typename Graph::template ReadCandidate<T>& candidate) {
-    log() << "Apply read candidate: loc-" << candidate.read_event->location
-          << ", thread=" << candidate.read_event->threadId << "\n";
-    T readValue = graph.ApplyReadCandidate<T>(candidate);
-    graph.Print(log());
-    return readValue;
+    return graph.AddReadEvent<T>(location, threadId, order);
   }
 
   template <class T>

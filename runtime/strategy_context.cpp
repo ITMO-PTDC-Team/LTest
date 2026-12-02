@@ -11,8 +11,9 @@ Strategy::~Strategy() {
   }
 }
 
-Strategy* GetActiveStrategy() {
-  return g_active_strategy;
+size_t wmm::ChooseReadCandidate(std::span<wmm::Event* const> candidates) {
+  return g_active_strategy ? g_active_strategy->ChooseReadCandidate(candidates)
+                           : 0;
 }
 
 void Strategy::ResetWmmGraph(int threads_count) {

@@ -1,17 +1,14 @@
 #include "include/wmm_runtime.h"
 
 #include <atomic>
-#include <cassert>
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
 #include "include/coro_ctx_guard.h"
 #include "include/lib.h"
-#include "include/scheduler.h"
 #include "include/wmm/wmm.h"
 
-using ltest::GetActiveStrategy;
 using ltest::log;
 using ltest::this_coro;
 using ltest::this_thread_id;
@@ -39,34 +36,13 @@ int GetLocationId(void* addr) {
 }
 
 template <typename T>
-T LoadFromGraph(void* addr, int location_id, int order) {
+T LoadFromGraph(int location_id, int order) {
   auto& graph = ltest::wmm::ExecutionGraph::GetInstance();
   const auto memory_order = order == kPlainAccess
                                 ? MemoryOrder::Plain
                                 : WmmUtils::OrderFromStd(
                                       static_cast<std::memory_order>(order));
-  auto candidates =
-      graph.LoadCandidates<T>(location_id, this_thread_id, memory_order);
-  assert(!candidates.empty() && "WMM graph returned no read candidates");
-
-  if (auto& logger = log(); logger.verbose) {
-    logger << "[WMM][candidates][graph] thread=" << this_thread_id
-           << " loc=" << location_id << " addr=" << addr << " order=" << order
-           << " count=" << candidates.size() << "\n";
-    for (size_t i = 0; i < candidates.size(); ++i) {
-      const auto& c = candidates[i];
-      logger << "  [" << i << "] value=" << c.value
-             << " write=" << c.write_event->AsString()
-             << " read=" << c.read_event->AsString() << "\n";
-    }
-  }
-
-  int choice_index = __ltest_wmm_choice(static_cast<int>(candidates.size()));
-  if (choice_index < 0 ||
-      static_cast<size_t>(choice_index) >= candidates.size()) {
-    choice_index = 0;
-  }
-  return graph.ApplyReadCandidate<T>(candidates[choice_index]);
+  return graph.Load<T>(location_id, this_thread_id, memory_order);
 }
 
 template <typename T>
@@ -76,7 +52,7 @@ T LoadImpl(void* addr, int order) {
       ltest::SchedCtxGuard guard;
       auto& graph = ltest::wmm::ExecutionGraph::GetInstance();
       if (auto location = graph.FindLocation(addr, sizeof(T))) {
-        return LoadFromGraph<T>(addr, *location, order);
+        return LoadFromGraph<T>(*location, order);
       }
     }
     T value;
@@ -88,7 +64,7 @@ T LoadImpl(void* addr, int order) {
     return atom->load(static_cast<std::memory_order>(order));
   }
   ltest::SchedCtxGuard guard;
-  return LoadFromGraph<T>(addr, GetLocationId<T>(addr), order);
+  return LoadFromGraph<T>(GetLocationId<T>(addr), order);
 }
 
 template <typename T>
@@ -316,17 +292,4 @@ extern "C" uint64_t __ltest_wmm_rmw_i64(
     void* addr, int order, AtomicRmwOp op, uint64_t operand) {
   return static_cast<uint64_t>(
       AtomicRmwImpl<int64_t>(addr, order, op, static_cast<int64_t>(operand)));
-}
-
-extern "C" int __ltest_wmm_choice(int candidates_count) {
-  // this is the only place where we give choice to the strategy
-  auto* strategy = GetActiveStrategy();
-  if (!strategy || candidates_count <= 0) {
-    return 0;
-  }
-  if (candidates_count == 1) {
-    return 0;
-  }
-  return static_cast<int>(strategy->ChooseCandidate(
-      static_cast<size_t>(candidates_count)));
 }

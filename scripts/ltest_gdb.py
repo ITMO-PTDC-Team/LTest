@@ -113,7 +113,8 @@ class LTestUnwinder(gdb.unwinder.Unwinder):
 
 def _internal_frame(frame):
     name = frame.name() or ""
-    return (name in ("CoroYield", "CoroutineStatusChange")
+    return (name in ("CoroYield", "CoroYieldIfConcurrent",
+                     "CoroutineStatusChange")
             or name.startswith(("boost::context::", "ltest::DonorTls::")))
 
 

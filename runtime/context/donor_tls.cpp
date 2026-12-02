@@ -76,7 +76,8 @@ DonorTls::DonorTls(std::size_t logical_id) {
       throw std::bad_alloc();
     mapping = boost::context::protected_fixedsize_stack(stack_.size + native_size)
                   .allocate();
-    stack_.sp = static_cast<char*>(mapping.sp) - native_size - page;
+    native_mapping_size_ = native_size + page;
+    stack_.sp = static_cast<char*>(mapping.sp) - native_mapping_size_;
     // Separate downward-growing stacks: target execution below, native
     // parking and TLS cleanup above. pthread_attr_setstack supplies no guard.
     if (mprotect(stack_.sp, page, PROT_NONE))
@@ -134,6 +135,10 @@ bool DonorTls::ResumeCleanup() {
     if (!error) {
       pointer_ = nullptr;
       debug_.donor_tid = 0;
+      // The native guard starts immediately above the fiber stack.
+      if (munmap(stack_.sp, native_mapping_size_) != 0)
+        throw std::system_error(errno, std::generic_category(),
+                                "unmapping TLS donor stack");
       return true;
     }
     if (error != EBUSY)

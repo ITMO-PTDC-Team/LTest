@@ -38,6 +38,7 @@ class DonorTls {
   void* pointer_ = nullptr;
   bool cleanup_requested_ = false;
   boost::context::stack_context stack_{};
+  std::size_t native_mapping_size_ = 0;
   bool stack_in_use_ = false;
   DebugThread debug_;
 };

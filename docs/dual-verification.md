@@ -44,7 +44,7 @@ FollowUpResponse(result)
 
 - `runtime/include/verifying_macro.h` - `target_method_dual` и awaiter-wrapper.
 - `runtime/include/lincheck_dual.h` - типы дуальной истории и checker.
-- `runtime/include/scheduler.h` - `DualStrategyScheduler`, `DualTLAScheduler`,
+- `runtime/include/scheduler.h` - `DualStrategyScheduler`
   replay, minimization, deadlock handling.
 - `runtime/include/verifying.h` - `SpecDual`, `RunDual`,
   `LTEST_ENTRYPOINT_DUAL`.
@@ -74,19 +74,11 @@ target_method_dual(genArgs, Ret, Target, method, Args...);
 5. после wakeup пишет `FollowUpInvoke`, вызывает `await_resume()` и пишет
    `FollowUpResponse`.
 
-Wrapper также управляет временем жизни awaitable-объектов через `KeepAlive`,
-отложенным уничтожением coroutine handles через `DeferDestroy`, и умеет
-вызывать `unregister()` у awaiter-а при принудительном завершении раунда.
-
-Для некоторых внешних awaiter-ов есть два opt-in флага:
+Для некоторых внешних awaiter-ов есть один opt-in флаг:
 
 - `ltest_emit_request_before_suspend = true` - request считается завершённым
   до вызова `await_suspend()`. Это нужно, если сам `await_suspend()` ожидает,
   что request уже виден checker-у.
-- `ltest_cleanup_before_target_destroy = true` - deferred cleanup выполняется
-  до уничтожения target-объекта. Это нужно для awaiter-ов, которые при cleanup
-  обращаются к объекту примитива.
-
 ## Контракт спецификации
 
 Дуальный target использует `SpecDual` и entrypoint:
@@ -104,10 +96,10 @@ LTEST_ENTRYPOINT_DUAL(spec_t);
 ```cpp
 static auto GetDualMethods() {
   using S = MySpec;
-  DualMethodMap<S> m;
+  ltest::DualMethodMap<S> m;
 
   m.emplace("try_op", DualNonBlockingMethod<S>{
-      [](S* s, void* args) -> ValueWrapper {
+      [](S* s, void* args) -> ltest::ValueWrapper {
         return s->TryOp(args);
       }});
 
@@ -117,7 +109,7 @@ static auto GetDualMethods() {
       };
 
   DualFollowUpMethod<S> wait_fol =
-      [](S* s, void* args, int op_id) -> std::optional<ValueWrapper> {
+      [](S* s, void* args, int op_id) -> std::optional<ltest::ValueWrapper> {
         return s->FollowUpWait(args, op_id);
       };
 
@@ -227,10 +219,10 @@ static ltest::WorkloadPolicy GetWorkloadPolicy() {
 - `fail` - видимый deadlock считается ошибкой, процесс возвращает код `4`;
 - `checker` - при deadlock проверить partial history; если она
   линеаризуема, раунд принимается как неинформативный;
-- `explore` - если partial history линеаризуема, scheduler пробует соседние
-  interleavings через `ExploreRound`;
-- `rollback` - если partial history линеаризуема, scheduler пытается удалить
-  blocked wait-задачу, добавить progress-метод из policy и replay-нуть раунд;
+- `explore` - если partial history линеаризуема, родительский процесс
+  пробует соседние interleavings в новых дочерних процессах;
+- `rollback` - если partial history линеаризуема, родительский процесс пытается
+  удалить blocked wait-задачу, добавить progress-метод из policy и replay-нуть раунд;
   затем fallback к `explore`.
 
 Для acceptance-прогонов дуальных структур обычно используется:
@@ -244,14 +236,14 @@ static ltest::WorkloadPolicy GetWorkloadPolicy() {
 
 ## Коды возврата
 
-`TrapRunDual()` возвращает:
+Процесс LTest возвращает:
 
 - `0` - `success!`, нарушений не найдено;
 - `3` - `non linearized:`, checker нашёл нелинеаризуемую историю;
 - `4` - `deadlock detected:`, deadlock был признан ошибкой политики.
 
-При `--minimize=true` scheduler сначала печатает полный сценарий, потом
-пытается сократить его тем же interleaving, rescheduling и smart minimizer-ом.
+При `--minimize=true` сначала печатается полный сценарий, потом родительский
+процесс пытается сократить его тем же interleaving, rescheduling и smart minimizer-ом.
 
 ## Сборка
 

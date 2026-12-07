@@ -20,7 +20,7 @@ struct TLAStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
     throw std::runtime_error("use Next() directly for TLA scheduler");
   }
   StrategyNextResult NextSchedule() override {
-    if (auto task = this->GetReplayTask()) return *task;
+    if (auto action = this->GetReplayAction()) return *action;
 
     std::vector<size_t> choices;
     for (size_t tid = 0; tid < this->threads.size(); ++tid) {
@@ -41,12 +41,19 @@ struct TLAStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
 
   bool IsExhausted() override { return GetSharedState().is_exhausted; }
 
+  StrategyNextResult NextAction(bool generate) override {
+    if (generate && exploring) return Next();
+    return BaseStrategyWithThreads<TargetObj, Verifier>::NextAction(generate);
+  }
+
   StrategyNextResult Next() override {
     if (!exploring) return NextSchedule();
     auto& state = GetSharedState();
     if (frame_counter < state.frames_size) {
       auto frame = ReadFrame(frame_counter);
       frame_counter++;
+      // The scheduler validates the identity when applying the action.
+      if (frame.is_timeout) return frame.wait;
       auto& tasks = this->threads[frame.thread_id];
       [[maybe_unused]] bool os_status = this->CanThreadContinue(frame.thread_id);
       assert(os_status && "couldn't verify os task in replay phase");
@@ -62,16 +69,35 @@ struct TLAStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
         }
         tasks.emplace_back(this->BuildTask(frame.constr_id, frame.thread_id,
                                            this->new_task_id++));
+        this->RegisterTask(tasks.back(), frame.thread_id);
         this->OnVerifierTaskStart(tasks.back(), frame.thread_id);
       }
       assert(frame.task_index < tasks.size() &&
              "couldn't find task in replay phase");
+      if (!tasks[frame.task_index]->IsReturned() &&
+          tasks[frame.task_index]->IsBlocked())
+        return NEED_REPLAY;
       if (!frame.is_new && !this->sched_checker.Verify(
                                std::string{tasks[frame.task_index]->GetName()},
                                frame.thread_id, false)) {
         return NEED_REPLAY;
       }
       return TaskWithMetaData{tasks[frame.task_index], frame.thread_id};
+    }
+    // Enumerate timeout alternatives as part of the same DFS as task actions.
+    // Try them first so runnable polling does not hide an available timeout.
+    if (start_thread_id == 0 && start_constr_id == 0) {
+      const auto waits = PendingExpirations();
+      if (start_timeout_index < waits.size()) {
+        Frame frame{};
+        frame.is_timeout = true;
+        frame.wait = waits[start_timeout_index];
+        frame.timeout_index = start_timeout_index;
+        AppendFrame(frame);
+        ResetChoiceSearch();
+        ++frame_counter;
+        return frame.wait;
+      }
     }
     for (size_t i = start_thread_id; i < this->threads.size(); ++i) {
       auto& tasks = this->threads[i];
@@ -88,8 +114,7 @@ struct TLAStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
         }
         // Task exists.
         AppendFrame({i, 0, tasks.size() - 1, false});
-        start_constr_id = 0;
-        start_thread_id = 0;
+        ResetChoiceSearch();
         frame_counter++;
         return TaskWithMetaData{tasks.back(), i};
       }
@@ -107,10 +132,10 @@ struct TLAStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
         }
         const size_t task_index = tasks.size();
         tasks.emplace_back(this->BuildTask(constr_id, i, this->new_task_id++));
+        this->RegisterTask(tasks.back(), i);
         this->OnVerifierTaskStart(tasks.back(), i);
         AppendFrame({i, constr_id, task_index, true});
-        start_constr_id = 0;
-        start_thread_id = 0;
+        ResetChoiceSearch();
         frame_counter++;
         return TaskWithMetaData{tasks.back(), i};
       }
@@ -139,7 +164,9 @@ struct TLAStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
     if (!state.frames_size) return;
     frames.Map(state.frames_size * sizeof(Frame));
     auto frame = ReadFrame(--state.frames_size);
-    if (!frame.is_new) {
+    if (frame.is_timeout) {
+      start_timeout_index = frame.timeout_index + 1;
+    } else if (!frame.is_new) {
       start_thread_id = frame.thread_id + 1;
       start_constr_id = 0;
     } else if (frame.constr_id + 1 == this->constructors.size()) {
@@ -172,7 +199,16 @@ struct TLAStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
     size_t task_index{};
     // Is true if the task was created at this step.
     bool is_new{};
+    bool is_timeout{};
+    ExpireWait wait{};
+    size_t timeout_index{};
   };
+
+  void ResetChoiceSearch() {
+    start_thread_id = 0;
+    start_constr_id = 0;
+    start_timeout_index = 0;
+  }
 
   Frame ReadFrame(size_t index) const {
     Frame frame;
@@ -205,6 +241,7 @@ struct TLAStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
   size_t frame_counter = 0;
   size_t start_thread_id = 0;
   size_t start_constr_id = 0;
+  size_t start_timeout_index = 0;
   bool exploring = false;
 };
 

@@ -15,7 +15,7 @@ struct PickStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
   virtual std::optional<size_t> PickSchedule() = 0;
 
   using TargetFactory =
-      typename BaseStrategyWithThreads<TargetObj, Verifier>::TargetFactory;
+      BaseStrategyWithThreads<TargetObj, Verifier>::TargetFactory;
 
   explicit PickStrategy(size_t threads_count,
                         std::vector<TaskBuilder> constructors,
@@ -27,7 +27,7 @@ struct PickStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
   std::optional<size_t> NextThreadId() override { return Pick(); }
 
   StrategyNextResult NextSchedule() override {
-    if (auto task = this->GetReplayTask()) return *task;
+    if (auto action = this->GetReplayAction()) return *action;
     auto& round_schedule = this->round_schedule;
     auto current_thread_opt = PickSchedule();
     if (!current_thread_opt.has_value()) {

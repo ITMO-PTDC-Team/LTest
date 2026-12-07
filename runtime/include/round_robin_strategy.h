@@ -10,6 +10,7 @@ namespace ltest {
 struct RoundRobinSharedState : StrategySharedState<RoundRobinSharedState> {
   size_t next_task = 0;
   wmm::EventId last_write_tried = -1;
+  size_t next_action = 0;
 };
 
 template <typename TargetObj, StrategyTaskVerifier Verifier>
@@ -75,6 +76,11 @@ struct RoundRobinStrategy : PickStrategy<TargetObj, Verifier> {
   }
 
   size_t& next_task = this->GetSharedState().next_task;
+
+ protected:
+  size_t ChooseActionIndex(size_t count) override {
+    return this->GetSharedState().next_action++ % count;
+  }
 };
 
 }  // namespace ltest

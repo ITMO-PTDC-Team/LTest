@@ -19,7 +19,7 @@ jobs:
     steps:
       - name: Install deps
         run: |
-          apt update && apt install -y git ninja-build valgrind libboost-context1.81-dev libgflags-dev libclang-19-dev pkg-config libcapstone-dev && \
+          apt update && apt install -y git ninja-build valgrind libboost-context1.81-dev libgflags-dev llvm-19-dev pkg-config libcapstone-dev && \
           git clone --depth=1 https://github.com/Kirillog/syscall_intercept.git && \
           cmake syscall_intercept -G Ninja -B syscall_intercept/build -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang && \
           cmake --build syscall_intercept/build --target install
@@ -47,7 +47,7 @@ jobs:
     steps:
       - name: Install deps
         run: |
-          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev libclang-19-dev && \
+          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev llvm-19-dev && \
           git clone https://github.com/Kirillog/syscall_intercept.git &&  \
           cmake syscall_intercept -G Ninja -B syscall_intercept/build -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang && \
           cmake --build syscall_intercept/build --target install
@@ -75,7 +75,7 @@ jobs:
     steps:
       - name: Install deps
         run: |
-          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev libclang-19-dev \
+          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev llvm-19-dev \
             protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev \
             libboost-filesystem1.81-dev libboost-program-options1.81-dev libboost-regex1.81-dev \
             libdouble-conversion-dev libfast-float-dev libevent-dev libssl-dev libfmt-dev \
@@ -111,7 +111,7 @@ jobs:
     steps:
       - name: Install deps
         run: |
-          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev libclang-19-dev \
+          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev llvm-19-dev \
                     protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev \
                     libboost-filesystem1.81-dev libboost-program-options1.81-dev libboost-regex1.81-dev \
                     libdouble-conversion-dev libfast-float-dev libevent-dev libssl-dev libfmt-dev \
@@ -157,7 +157,7 @@ jobs:
     steps:
       - name: Install deps
         run: |
-          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev libclang-19-dev && \
+          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev llvm-19-dev && \
           git clone https://github.com/Kirillog/syscall_intercept.git &&  \
           cmake syscall_intercept -G Ninja -B syscall_intercept/build -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang && \
           cmake --build syscall_intercept/build --target install
@@ -187,7 +187,7 @@ jobs:
     steps:
       - name: Install deps
         run: |
-          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev libclang-19-dev \
+          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev llvm-19-dev \
                     protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev \
                     libboost-filesystem1.81-dev libboost-program-options1.81-dev libboost-regex1.81-dev \
                     libdouble-conversion-dev libfast-float-dev libevent-dev libssl-dev libfmt-dev \

@@ -13,6 +13,19 @@ function(add_wmm_litmus name expect_fail)
   )
 endfunction()
 
+function(add_wmm_external_litmus name)
+  set(source_name "${name}.cpp")
+  verify_external_target(${name})
+  list(APPEND WMM_TARGET_LIST ${name})
+  set(WMM_TARGET_LIST ${WMM_TARGET_LIST} PARENT_SCOPE)
+  add_test(NAME "litmus_${name}"
+    COMMAND ${name} --wmm_enabled --threads 1 --rounds 1)
+  set_tests_properties("litmus_${name}" PROPERTIES
+    LABELS "litmus;wmm"
+    ENVIRONMENT_MODIFICATION "LD_PRELOAD=string_prepend:$<TARGET_FILE:preload_with_main>:"
+  )
+endfunction()
+
 add_wmm_litmus(litmus1_sc FALSE)
 add_wmm_litmus(litmus2_relaxed_sc FALSE)
 add_wmm_litmus(litmus3_sc FALSE)
@@ -39,6 +52,13 @@ add_wmm_litmus(litmus23_postdec_sc FALSE)
 add_wmm_litmus(litmus24_oreq_weak TRUE)
 add_wmm_litmus(litmus25_xoreq_relacq FALSE)
 add_wmm_litmus(litmus26_xoreq_weak TRUE)
+
+add_library(wmm_storage_reuse SHARED storage_reuse.cpp)
+add_wmm_external_litmus(litmus27_stack_reuse)
+target_link_libraries(litmus27_stack_reuse PRIVATE wmm_storage_reuse)
+add_wmm_external_litmus(litmus28_heap_reuse)
+target_link_libraries(litmus28_heap_reuse PRIVATE wmm_storage_reuse)
+add_wmm_external_litmus(litmus29_plain_atomic)
 
 add_custom_target(verify-litmus
   DEPENDS

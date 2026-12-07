@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <concepts>
 #include <sstream>
+#include <type_traits>
 
 #include "common.h"
 #include "vector_clock.h"
@@ -163,17 +164,17 @@ T ApplyAtomicRmwOp(AtomicRmwOp op, T readValue, T operand) {
     case AtomicRmwOp::Exchange:
       return operand;
     case AtomicRmwOp::FetchAdd:
-      if constexpr (requires {
-                      { readValue + operand } -> std::convertible_to<T>;
-                    }) {
-        return readValue + operand;
+      if constexpr (std::integral<T>) {
+        using U = std::make_unsigned_t<decltype(+readValue)>;
+        return static_cast<T>(static_cast<U>(readValue) +
+                              static_cast<U>(operand));
       }
       break;
     case AtomicRmwOp::FetchSub:
-      if constexpr (requires {
-                      { readValue - operand } -> std::convertible_to<T>;
-                    }) {
-        return readValue - operand;
+      if constexpr (std::integral<T>) {
+        using U = std::make_unsigned_t<decltype(+readValue)>;
+        return static_cast<T>(static_cast<U>(readValue) -
+                              static_cast<U>(operand));
       }
       break;
     case AtomicRmwOp::FetchAnd:
@@ -213,6 +214,18 @@ T ApplyAtomicRmwOp(AtomicRmwOp op, T readValue, T operand) {
                       } -> std::convertible_to<T>;
                     }) {
         return std::max(readValue, operand);
+      }
+      break;
+    case AtomicRmwOp::FetchUMin:
+      if constexpr (std::integral<T> && !std::same_as<T, bool>) {
+        using U = std::make_unsigned_t<T>;
+        return static_cast<T>(std::min<U>(readValue, operand));
+      }
+      break;
+    case AtomicRmwOp::FetchUMax:
+      if constexpr (std::integral<T> && !std::same_as<T, bool>) {
+        using U = std::make_unsigned_t<T>;
+        return static_cast<T>(std::max<U>(readValue, operand));
       }
       break;
   }

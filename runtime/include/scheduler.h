@@ -8,6 +8,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -131,7 +132,7 @@ struct Strategy {
   void SetAllowNewTasks(bool v) { allow_new_tasks_ = v; }
   bool AllowNewTasks() const { return allow_new_tasks_; }
 
-  virtual ~Strategy() = default;
+  virtual ~Strategy();
 
   // Sets the custom round during StartNextRound().
   virtual void SetCustomRound(const CustomRound& custom_round) = 0;
@@ -160,16 +161,17 @@ struct Strategy {
   virtual std::vector<std::string> GetDeadlockProgressMethods(
       std::string_view wait_method) const = 0;
 
+  virtual size_t ChooseReadCandidate(std::span<wmm::Event* const> candidates) {
+    std::uniform_int_distribution<size_t> dist(0, candidates.size() - 1);
+    return dist(GetSharedState().choice_rng);
+  }
+
  protected:
   // For current round returns first task index in thread which is greater
   // than `round_schedule[thread]` or the same index if the task is not finished
   virtual int GetNextTaskInThread(int thread_index) const = 0;
 
-  void ResetWmmGraph(int threads_count) {
-    if (ltest::wmm::wmm_enabled) {
-      wmm_graph.Reset(threads_count);
-    }
-  }
+  void ResetWmmGraph(int threads_count);
 
   // when generated round is explored this vector stores indexes of tasks
   // that will be invoked next in each thread

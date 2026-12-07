@@ -12,6 +12,7 @@ namespace ltest {
 // Persistent strategy data shared between the parent and forked workers.
 struct BaseStrategySharedState {
   std::mt19937 rng;
+  std::mt19937 choice_rng;
 
   virtual ~BaseStrategySharedState() = default;
 
@@ -21,6 +22,7 @@ struct BaseStrategySharedState {
 
   virtual void Restore(const BaseStrategySharedState& snapshot) {
     rng = snapshot.rng;
+    choice_rng = snapshot.choice_rng;
   }
 };
 

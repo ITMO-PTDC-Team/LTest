@@ -59,6 +59,7 @@ target_link_libraries(litmus27_stack_reuse PRIVATE wmm_storage_reuse)
 add_wmm_external_litmus(litmus28_heap_reuse)
 target_link_libraries(litmus28_heap_reuse PRIVATE wmm_storage_reuse)
 add_wmm_external_litmus(litmus29_plain_atomic)
+add_wmm_external_litmus(litmus30_futex_wait)
 
 add_custom_target(verify-litmus
   DEPENDS

@@ -3,6 +3,9 @@
 #include <pthread.h>
 
 #include <atomic>
+#include <boost/context/stack_context.hpp>
+
+#include "../include/debugger.h"
 
 namespace ltest {
 
@@ -10,12 +13,16 @@ namespace ltest {
 // yield hands execution back to the scheduler until the next logical resume.
 class DonorTls {
  public:
-  DonorTls();
+  explicit DonorTls(std::size_t logical_id);
   DonorTls(const DonorTls&) = delete;
   DonorTls& operator=(const DonorTls&) = delete;
   [[nodiscard]] void* ThreadPointer() const;
+  DebugThread& DebugInfo() { return debug_; }
   void RequestCleanup();
+  bool CleanupRequested() const { return cleanup_requested_; }
   bool ResumeCleanup();
+  boost::context::stack_context AcquireStack(std::size_t bytes);
+  bool ReleaseStack(const boost::context::stack_context& stack) noexcept;
   static bool YieldCleanup();
   static bool IsCleaningUp() { return zombie_ != nullptr; }
 
@@ -30,6 +37,10 @@ class DonorTls {
   pthread_t handle_{};
   void* pointer_ = nullptr;
   bool cleanup_requested_ = false;
+  boost::context::stack_context stack_{};
+  std::size_t native_mapping_size_ = 0;
+  bool stack_in_use_ = false;
+  DebugThread debug_;
 };
 
 }  // namespace ltest

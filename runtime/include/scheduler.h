@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -42,7 +43,32 @@ struct TaskWithMetaData {
 enum StrategyNextScheduleFailure { DEADLOCK, NEED_REPLAY };
 
 using StrategyNextResult =
-    std::variant<StrategyNextScheduleFailure, TaskWithMetaData>;
+    std::variant<StrategyNextScheduleFailure, TaskWithMetaData, ExpireWait>;
+
+// Only the scheduler turns live registrations into pointer-free replay actions.
+static std::vector<ExpireWait> PendingExpirations() {
+  SchedCtxGuard guard;
+  std::vector<ExpireWait> actions;
+  actions.reserve(block_manager.timed_waiters.size());
+  for (const auto* wait : block_manager.timed_waiters)
+    actions.push_back({wait->operation, wait->sequence});
+  std::sort(actions.begin(), actions.end(), [](const auto& a, const auto& b) {
+    return std::tie(a.operation, a.sequence) <
+           std::tie(b.operation, b.sequence);
+  });
+  return actions;
+}
+
+static bool ApplyExpiration(const ExpireWait& action) {
+  SchedCtxGuard guard;
+  const auto& waits = block_manager.timed_waiters;
+  const auto it =
+      std::find_if(waits.begin(), waits.end(), [&](const auto* wait) {
+        return wait->operation == action.operation &&
+               wait->sequence == action.sequence;
+      });
+  return it != waits.end() && block_manager.Expire(**it);
+}
 
 /// StrategyTaskVerifier is required for scheduling only allowed tasks
 /// Some data structures doesn't allow us to schedule one tasks before another
@@ -122,12 +148,26 @@ struct Strategy {
   // round replaying functionality)
   virtual StrategyNextResult NextSchedule() = 0;
 
+  // Select timeout actions before task selection can construct an operation.
+  virtual StrategyNextResult NextAction(bool generate) {
+    return generate ? Next() : NextSchedule();
+  }
+
   // Returns { task, its thread id } by task id. (TODO: make it `const` method)
   virtual std::optional<std::tuple<Task&, int>> GetTask(int task_id) = 0;
 
   // TODO: abstract this method more (returning `vector<StableVector<...>>` is
   // not good)
   virtual const std::vector<StableVector<Task>>& GetTasks() const = 0;
+
+  size_t GetFirstUnfinishedTaskIndex(size_t thread_id) {
+    const auto& threads = GetTasks();
+    unfinished_task_indices.resize(threads.size());
+    auto& index = unfinished_task_indices[thread_id];
+    const auto& tasks = threads[thread_id];
+    while (index < tasks.size() && tasks[index]->IsReturned()) ++index;
+    return index;
+  }
 
   void SetAllowNewTasks(bool v) { allow_new_tasks_ = v; }
   bool AllowNewTasks() const { return allow_new_tasks_; }
@@ -176,6 +216,8 @@ struct Strategy {
   // when generated round is explored this vector stores indexes of tasks
   // that will be invoked next in each thread
   std::vector<int> round_schedule;
+  // Only completed prefixes are cached; live task readiness can change.
+  std::vector<size_t> unfinished_task_indices;
   ltest::wmm::ExecutionGraph& wmm_graph =
       ltest::wmm::ExecutionGraph::GetInstance();
   bool allow_new_tasks_ = true;
@@ -216,18 +258,23 @@ struct BaseStrategyWithThreads : public Strategy, OSSimulator {
       threads.emplace_back();
     }
 
+    logical_thread_count = threads_count;
     current_max_thread_id = threads_count ? threads_count - 1 : 0;
     verifier_hooks::OnRoundStart(sched_checker, threads_count);
     SetAllowNewTasks(attempt_session->request.kind == AttemptKind::Generate);
   }
 
  protected:
-  std::optional<StrategyNextResult> GetReplayTask() {
+  std::optional<StrategyNextResult> GetReplayAction() {
     const auto& request = attempt_session->request;
     if (request.kind == AttemptKind::Generate) return std::nullopt;
     if (!RefreshReplayTasks()) return NEED_REPLAY;
     if (request.kind != AttemptKind::FixedReplay) return std::nullopt;
-    const int id = request.ordering[attempt_session->report.ordering.size()];
+    const auto& action =
+        request.ordering[attempt_session->report.ordering.size()];
+    if (const auto* expiration = std::get_if<ExpireWait>(&action))
+      return *expiration;
+    const int id = std::get<int>(action);
     Task* task = BuildReplayOperation(id);
     if (!task) return NEED_REPLAY;
     auto info = GetTask(id);
@@ -248,6 +295,7 @@ struct BaseStrategyWithThreads : public Strategy, OSSimulator {
     // TODO: Preserve generated argument values and logical dependencies for
     // child-local reconstruction instead of rerunning the argument generator.
     thread.emplace_back(BuildTask(op->builder, op->thread, op->id));
+    RegisterTask(thread.back(), op->thread);
     return &thread.back();
   }
 
@@ -283,22 +331,9 @@ struct BaseStrategyWithThreads : public Strategy, OSSimulator {
   }
 
   std::optional<std::tuple<Task&, int>> GetTask(int task_id) override {
-    // TODO: can this be optimized?
-    int thread_id = 0;
-    for (auto& thread : threads) {
-      size_t tasks = thread.size();
-
-      for (size_t i = 0; i < tasks; ++i) {
-        Task& task = thread[i];
-        if (task->GetId() == task_id) {
-          std::tuple<Task&, int> result = {task, thread_id};
-          return result;
-        }
-      }
-
-      thread_id++;
-    }
-    return std::nullopt;
+    auto it = tasks_by_id.find(task_id);
+    if (it == tasks_by_id.end()) return std::nullopt;
+    return std::tuple<Task&, int>{*it->second.first, it->second.second};
   }
 
   const std::vector<StableVector<Task>>& GetTasks() const override {
@@ -332,6 +367,7 @@ struct BaseStrategyWithThreads : public Strategy, OSSimulator {
 
     // custom round threads count might differ from the generated rounds
     this->threads.resize(custom_threads_count);
+    logical_thread_count = custom_threads_count;
     this->round_schedule.resize(custom_threads_count, -1);
     ResetWmmGraph(custom_threads_count);
     this->ConstructTarget();
@@ -344,6 +380,7 @@ struct BaseStrategyWithThreads : public Strategy, OSSimulator {
       for (size_t i = 0; i < builders.size(); ++i) {
         auto task = BuildTask(builder_index++, current_thread, new_task_id++);
         thread_tasks.emplace_back(task);
+        RegisterTask(thread_tasks.back(), current_thread);
       }
       this->threads[current_thread] = std::move(thread_tasks);
     }
@@ -356,6 +393,10 @@ struct BaseStrategyWithThreads : public Strategy, OSSimulator {
 
   void OnVerifierTaskFinish(Task& task, size_t thread_id) override {
     sched_checker.OnFinished(task, thread_id);
+    if constexpr (std::is_same_v<Verifier, OnlyOneTaskPerThreadVerifier>) {
+      assert(logical_thread_count != 0);
+      --logical_thread_count;
+    }
   }
 
   bool VerifyTaskStart(Task& task, size_t thread_id,
@@ -368,6 +409,19 @@ struct BaseStrategyWithThreads : public Strategy, OSSimulator {
   void OnVerifierTaskStart(Task& task, size_t thread_id) override {
     ltest::verifier_hooks::OnTaskStarted(
         sched_checker, std::string(task->GetName()), thread_id, task->GetId());
+  }
+
+  StrategyNextResult NextAction(bool generate) override {
+    if (!generate)
+      if (auto replay = GetReplayAction()) return *replay;
+    if (auto wait = ChooseTimedWait(generate)) return *wait;
+    auto action = generate ? Next() : NextSchedule();
+    // An idle thread may have no verifier-permitted constructor. No task was
+    // selected in that case, and pending timeouts still provide progress.
+    if (auto failure = std::get_if<StrategyNextScheduleFailure>(&action);
+        failure && *failure == DEADLOCK)
+      if (auto wait = ChooseTimedWait(generate, true)) return *wait;
+    return action;
   }
 
   StrategyNextResult Next() override {
@@ -411,12 +465,47 @@ struct BaseStrategyWithThreads : public Strategy, OSSimulator {
                                     task->GetId());
 
       threads[thread_index].emplace_back(std::move(task));
+      RegisterTask(threads[thread_index].back(), thread_index);
     }
 
     return TaskWithMetaData{threads[thread_index].back(), thread_index};
   }
 
  protected:
+  size_t CountRunnableThreads(bool generate) {
+    size_t count = 0;
+    for (size_t tid = 0; tid < threads.size(); ++tid) {
+      if (!CanThreadContinue(tid)) continue;
+      if (generate) {
+        const bool free =
+            threads[tid].empty() || threads[tid].back()->IsReturned();
+        if ((!AllowNewTasks() && free) || !NewTaskAreEnabled(tid)) continue;
+        if (!free && threads[tid].back()->IsBlocked()) continue;
+      } else {
+        const auto index = GetNextTaskInThread(tid);
+        if (index >= static_cast<int>(threads[tid].size()) ||
+            threads[tid][index]->IsBlocked())
+          continue;
+      }
+      ++count;
+    }
+    return count;
+  }
+
+  std::optional<ExpireWait> ChooseTimedWait(bool generate, bool force = false) {
+    auto waits = PendingExpirations();
+    if (waits.empty()) return std::nullopt;
+    const auto runnable = force ? 0 : CountRunnableThreads(generate);
+    const auto choice = ChooseActionIndex(runnable + waits.size());
+    if (choice < runnable) return std::nullopt;
+    return waits[choice - runnable];
+  }
+
+  virtual size_t ChooseActionIndex(size_t count) {
+    return std::uniform_int_distribution<size_t>(
+        0, count - 1)(GetSharedState().rng);
+  }
+
   StartContext GetStartContext() const {
     StartContext ctx{};
     ctx.threads = threads.size();
@@ -459,8 +548,15 @@ struct BaseStrategyWithThreads : public Strategy, OSSimulator {
     return task_index;
   }
 
+  void RegisterTask(Task& task, size_t thread) {
+    const auto [it, inserted] = tasks_by_id.emplace(
+        task->GetId(), std::pair{&task, static_cast<int>(thread)});
+    assert(inserted && "duplicate task id");
+  }
+
   void UpdateSimulatorState(size_t thread_id) override {
-    this->UpdateOSState(thread_id);
+    if (this->UpdateOSState(thread_id))
+      RegisterTask(threads.back().back(), threads.size() - 1);
     round_schedule.resize(threads.size(), -1);
   }
 
@@ -477,6 +573,7 @@ struct BaseStrategyWithThreads : public Strategy, OSSimulator {
   }
 
   int new_task_id = 0;
+  std::unordered_map<int, std::pair<Task*, int>> tasks_by_id;
   std::vector<const TaskBuilder*> replay_builders;
   Verifier sched_checker{};
   std::unique_ptr<TargetObj> state;
@@ -508,6 +605,14 @@ static bool HasPendingReplayTasks(Strategy& strategy,
   return false;
 }
 
+static inline bool HasUnfinishedTasks(Strategy& strategy) {
+  const auto& threads = strategy.GetTasks();
+  for (size_t tid = 0; tid < threads.size(); ++tid)
+    if (strategy.GetFirstUnfinishedTaskIndex(tid) < threads[tid].size())
+      return true;
+  return false;
+}
+
 static inline std::pair<bool, bool> GetUnfinishedAndRunnable(
     Strategy& strategy) {
   bool has_unfinished = false;
@@ -516,7 +621,8 @@ static inline std::pair<bool, bool> GetUnfinishedAndRunnable(
   const auto& threads = strategy.GetTasks();
   for (int tid = 0; tid < static_cast<int>(threads.size()); ++tid) {
     const auto& thr = threads[tid];
-    for (int i = 0; i < static_cast<int>(thr.size()); ++i) {
+    for (size_t i = strategy.GetFirstUnfinishedTaskIndex(tid); i < thr.size();
+         ++i) {
       const auto& t = thr[i];
       if (t->IsReturned()) continue;
 
@@ -715,12 +821,16 @@ struct StrategyScheduler : public Scheduler {
       if (generate && started.size() >= max_tasks)
         strategy.SetAllowNewTasks(false);
       if (!fixed) {
-        const bool unfinished = GetUnfinishedAndRunnable(strategy).first;
-        if (!strategy.AllowNewTasks() && !unfinished &&
+        if (!strategy.AllowNewTasks() && !HasUnfinishedTasks(strategy) &&
             (!replay || !HasPendingReplayTasks(strategy, request)))
           break;
       }
-      auto t = generate ? strategy.Next() : strategy.NextSchedule();
+      auto t = strategy.NextAction(generate);
+      if (auto wait = std::get_if<ExpireWait>(&t)) {
+        if (!ApplyExpiration(*wait)) return;
+        report.ordering.push_back(*wait);
+        continue;
+      }
       if (auto f = std::get_if<StrategyNextScheduleFailure>(&t)) {
         if (*f == DEADLOCK && WaitForPendingIo()) continue;
         if (*f == NEED_REPLAY) {
@@ -730,16 +840,19 @@ struct StrategyScheduler : public Scheduler {
           }
           auto [unfinished, runnable] = GetUnfinishedAndRunnable(strategy);
           if (unfinished && !runnable && WaitForPendingIo()) continue;
-          deadlock_detected = unfinished && !runnable;
+          deadlock_detected =
+              unfinished && !runnable && !block_manager.HasTimedWait();
         } else if (*f == DEADLOCK)
-          deadlock_detected = GetUnfinishedAndRunnable(strategy).first;
+          deadlock_detected = HasUnfinishedTasks(strategy);
         break;
       }
       auto [next_task, thread_id] = std::get<TaskWithMetaData>(t);
-      // A fixed replay can select an I/O waiter before its kernel event arrives.
+      // A fixed replay can select an I/O waiter before its kernel event
+      // arrives.
       while (IsWaitingForIo(next_task.get())) {
         if (!WaitForPendingIo(next_task.get())) return;
       }
+      if (fixed && !next_task->IsReturned() && next_task->IsBlocked()) return;
       const int id = next_task->GetId();
       const bool is_new = !started.contains(id);
       if (fixed && next_task->IsReturned()) {
@@ -790,7 +903,9 @@ struct StrategyScheduler : public Scheduler {
     }
     if (fixed) {
       auto [unfinished, runnable] = GetUnfinishedAndRunnable(strategy);
-      deadlock_detected = unfinished && !runnable && !HasPendingExternalIo();
+      deadlock_detected = unfinished && !runnable &&
+                          !block_manager.HasTimedWait() &&
+                          !HasPendingExternalIo();
     }
     for (auto& op : report.operations) {
       auto task = strategy.GetTask(op.id);
@@ -856,12 +971,17 @@ struct DualStrategyScheduler : public DualScheduler {
       if (!replay && started.size() >= max_tasks)
         strategy.SetAllowNewTasks(false);
       if (!fixed) {
-        const bool unfinished = GetUnfinishedAndRunnable(strategy).first;
-        if ((replay || !strategy.AllowNewTasks()) && !unfinished &&
+        if ((replay || !strategy.AllowNewTasks()) &&
+            !HasUnfinishedTasks(strategy) &&
             (!replay || !HasPendingReplayTasks(strategy, request)))
           break;
       }
-      auto t = replay ? strategy.NextSchedule() : strategy.Next();
+      auto t = strategy.NextAction(!replay);
+      if (auto wait = std::get_if<ExpireWait>(&t)) {
+        if (!ApplyExpiration(*wait)) return;
+        report.ordering.push_back(*wait);
+        continue;
+      }
       if (auto f = std::get_if<StrategyNextScheduleFailure>(&t)) {
         if (*f == DEADLOCK && WaitForPendingIo()) continue;
         if (*f == NEED_REPLAY) {
@@ -871,15 +991,17 @@ struct DualStrategyScheduler : public DualScheduler {
           }
           auto [unfinished, runnable] = GetUnfinishedAndRunnable(strategy);
           if (unfinished && !runnable && WaitForPendingIo()) continue;
-          deadlock_detected = unfinished && !runnable;
+          deadlock_detected =
+              unfinished && !runnable && !block_manager.HasTimedWait();
         } else if (*f == DEADLOCK)
-          deadlock_detected = GetUnfinishedAndRunnable(strategy).first;
+          deadlock_detected = HasUnfinishedTasks(strategy);
         break;
       }
       auto [task, thread_id] = std::get<TaskWithMetaData>(t);
       while (IsWaitingForIo(task.get())) {
         if (!WaitForPendingIo(task.get())) return;
       }
+      if (fixed && !task->IsReturned() && task->IsBlocked()) return;
       const int id = task->GetId();
       const bool is_new = !started.contains(id);
       if (fixed && task->IsReturned()) {
@@ -931,7 +1053,9 @@ struct DualStrategyScheduler : public DualScheduler {
     }
     if (fixed) {
       auto [unfinished, runnable] = GetUnfinishedAndRunnable(strategy);
-      deadlock_detected = unfinished && !runnable && !HasPendingExternalIo();
+      deadlock_detected = unfinished && !runnable &&
+                          !block_manager.HasTimedWait() &&
+                          !HasPendingExternalIo();
     }
     for (auto& op : report.operations) {
       auto task = strategy.GetTask(op.id);

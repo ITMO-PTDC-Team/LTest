@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 
@@ -43,6 +44,15 @@ struct Writer {
     Fields(event.operation, event.kind, event.text);
   }
 
+  void Write(const ScheduleAction& action) {
+    const auto* expiration = std::get_if<ExpireWait>(&action);
+    Write(expiration != nullptr);
+    if (expiration)
+      Fields(expiration->operation, expiration->sequence);
+    else
+      Write(std::get<int>(action));
+  }
+
   template <class T>
   void Write(const std::vector<T>& values) {
     Write(values.size());
@@ -56,7 +66,7 @@ struct Writer {
 };
 
 struct Reader {
-  const std::vector<std::uint8_t>& bytes;
+  std::span<const std::uint8_t> bytes;
   size_t position = 0;
 
   void Check(size_t size) const {
@@ -89,6 +99,20 @@ struct Reader {
     Fields(event.operation, event.kind, event.text);
   }
 
+  void Read(ScheduleAction& action) {
+    bool expiration;
+    Read(expiration);
+    if (expiration) {
+      ExpireWait value;
+      Fields(value.operation, value.sequence);
+      action = value;
+    } else {
+      int operation;
+      Read(operation);
+      action = operation;
+    }
+  }
+
   template <class T>
   void Read(std::vector<T>& values) {
     size_t count;
@@ -115,7 +139,7 @@ std::vector<std::uint8_t> EncodeReport(const AttemptReport& q) {
   return std::move(w.bytes);
 }
 
-AttemptReport DecodeReport(const std::vector<std::uint8_t>& bytes) {
+AttemptReport DecodeReport(std::span<const std::uint8_t> bytes) {
   Reader r{bytes};
   AttemptReport q;
   r.Fields(q.operations, q.ordering, q.events);
@@ -131,7 +155,7 @@ void WriteReport(Buffer& buffer, const AttemptReport& report) {
 
 AttemptReport ReadReport(const Buffer& buffer) {
   auto* begin = static_cast<std::uint8_t*>(buffer.mapping);
-  return DecodeReport({begin, begin + buffer.capacity});
+  return DecodeReport({begin, buffer.capacity});
 }
 
 AttemptReport Fail(const std::string& message) {

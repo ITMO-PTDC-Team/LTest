@@ -25,7 +25,11 @@ void RemoveOperations(AttemptRequest& request,
                       const std::unordered_set<int>& removed) {
   std::erase_if(request.operations,
                 [&](const auto& op) { return removed.contains(op.id); });
-  std::erase_if(request.ordering, [&](int id) { return removed.contains(id); });
+  std::erase_if(request.ordering, [&](const auto& action) {
+    if (const auto* id = std::get_if<int>(&action))
+      return removed.contains(*id);
+    return removed.contains(std::get<ExpireWait>(action).operation);
+  });
 }
 
 AttemptSession* attempt_session = nullptr;

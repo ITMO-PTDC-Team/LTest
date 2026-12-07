@@ -3,9 +3,13 @@
 #include <string>
 
 #include "../runtime/include/wmm_runtime.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
+#include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Demangle/Demangle.h"
@@ -65,9 +69,11 @@ static bool HasAtomicOperationName(StringRef name) {
 }
 
 struct YieldInserter {
-  YieldInserter(Module &M) : M(M) {
+  YieldInserter(Module &M, const std::set<const Instruction *> &skipped_accesses)
+      : M(M), skipped_accesses(skipped_accesses) {
     CoroYieldF = M.getOrInsertFunction(
-        "CoroYield", FunctionType::get(Type::getVoidTy(M.getContext()), {}));
+        "CoroYieldIfConcurrent",
+        FunctionType::get(Type::getVoidTy(M.getContext()), {}));
   }
 
   void Run(const FunIndex &index) {
@@ -78,7 +84,8 @@ struct YieldInserter {
     }
 
     for (auto &F : M) {
-      if (IsNonAtomic(F.getName(), index)) {
+      if (!F.isDeclaration() && F.getName() != "CoroYield" &&
+          IsNonAtomic(F.getName(), index)) {
         InsertYields(F, index);
       }
     }
@@ -114,6 +121,9 @@ struct YieldInserter {
   }
 
   bool NeedInterrupt(Instruction *insn, const FunIndex &index) {
+    if (skipped_accesses.contains(insn)) {
+      return false;
+    }
     if (isa<LoadInst>(insn) || isa<StoreInst>(insn) ||
         isa<AtomicRMWInst>(insn) || isa<AtomicCmpXchgInst>(insn) ||
         IsAtomicWrapperCall(insn) /*||
@@ -155,6 +165,22 @@ struct YieldInserter {
     }
 
     visited.insert(name);
+
+    // Rust bitcode has already passed through LLVM optimization. Scheduling
+    // can touch other threads' memory and allocate/free runtime state.
+    constexpr Attribute::AttrKind invalidated[] = {
+        Attribute::Memory,     Attribute::NoSync,       Attribute::NoFree,
+        Attribute::NoCallback, Attribute::Speculatable, Attribute::WillReturn,
+        Attribute::NoRecurse};
+    for (auto attr : invalidated) F.removeFnAttr(attr);
+    for (auto &B : F) {
+      for (auto &I : B) {
+        if (auto *call = dyn_cast<CallBase>(&I);
+            call && !isa<IntrinsicInst>(call)) {
+          for (auto attr : invalidated) call->removeFnAttr(attr);
+        }
+      }
+    }
 
     Builder Builder(&*F.begin());
     for (auto &B : F) {
@@ -199,7 +225,8 @@ struct YieldInserter {
     if (auto call = dyn_cast<CallInst>(inst)) {
       if (auto fun = call->getCalledFunction()) {
         if (fun->hasName() &&
-            fun->getName() == CoroYieldF.getCallee()->getName()) {
+            (fun->getName() == "CoroYield" ||
+             fun->getName() == CoroYieldF.getCallee()->getName())) {
           return true;
         }
       }
@@ -211,6 +238,7 @@ struct YieldInserter {
   FunctionCallee CoroYieldF;
   std::set<StringRef> visited{};
   std::set<StringRef> atomic{};
+  const std::set<const Instruction *> &skipped_accesses;
 };
 
 static int StdOrderFromLlvm(AtomicOrdering ordering) {
@@ -355,12 +383,15 @@ static void InlineAtomicWrapper(CallBase &call,
 struct WmmAtomicInserter {
   explicit WmmAtomicInserter(Module &M) : M(M) {}
 
-  void Run() {
+  void InlineWrappers() {
     for (auto &F : M) {
       if (!F.isDeclaration()) {
         InlineAtomicWrappers(F);
       }
     }
+  }
+
+  void Run() {
     for (auto &F : M) {
       if (!F.isDeclaration()) {
         InstrumentFunction(F);
@@ -530,10 +561,43 @@ struct YieldInsertPass final : public PassInfoMixin<YieldInsertPass> {
     auto fun_index = CreateFunIndex(M);
 
     WmmAtomicInserter wmm{M};
-    wmm.Run();
+    wmm.InlineWrappers();
+    AM.invalidate(M, PreservedAnalyses::none());
 
-    YieldInserter gen{M};
+    // Classify before adding calls, while the analyses still describe the IR.
+    auto &FAM = AM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+    std::set<const Instruction *> skipped_accesses;
+    for (auto &F : M) {
+      if (F.isDeclaration()) {
+        continue;
+      }
+      auto &AA = FAM.getResult<AAManager>(F);
+      SmallDenseMap<const Value *, bool, 8> captured;
+      for (auto &B : F) {
+        for (auto &I : B) {
+          auto *load = dyn_cast<LoadInst>(&I);
+          auto *store = dyn_cast<StoreInst>(&I);
+          if ((!load && !store) || (load && !load->isSimple()) ||
+              (store && !store->isSimple())) {
+            continue;
+          }
+          auto *pointer = load ? load->getPointerOperand()
+                               : store->getPointerOperand();
+          auto *object = getUnderlyingObject(pointer);
+          // A noalias argument alone does not establish thread-private storage.
+          if ((isa<AllocaInst>(object) &&
+               isNonEscapingLocalObject(object, &captured)) ||
+              (load && AA.pointsToConstantMemory(MemoryLocation::get(load),
+                                                false))) {
+            skipped_accesses.insert(&I);
+          }
+        }
+      }
+    }
+
+    YieldInserter gen{M, skipped_accesses};
     gen.Run(fun_index);
+    wmm.Run();
     return PreservedAnalyses::none();
   };
 };
@@ -607,6 +671,10 @@ llvmGetPassPluginInfo() {
             PB.registerPipelineParsingCallback(
                 [](StringRef Name, ModulePassManager &mpm,
                    ArrayRef<PassBuilder::PipelineElement>) {
+                  if (Name == "ltest-yield") {
+                    mpm.addPass(YieldInsertPass());
+                    return true;
+                  }
                   if (Name == "mainreplacer") {
                     mpm.addPass(MainReplacerPass());
                     return true;

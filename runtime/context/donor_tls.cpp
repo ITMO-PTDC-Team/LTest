@@ -4,6 +4,7 @@
 #include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <time.h>
 
 #include <boost/context/protected_fixedsize_stack.hpp>
 #include <boost/context/stack_traits.hpp>
@@ -27,12 +28,10 @@ void DonorTls::SetState(State next) {
 }
 
 // No libc or TLS access: the executor may be borrowing the donor's TLS.
-void DonorTls::WaitWhile(State expected, const timespec* timeout) {
+void DonorTls::WaitWhile(State expected) {
   while (state_.load(std::memory_order_acquire) == expected) {
     syscall_no_intercept(SYS_futex, &state_, FUTEX_WAIT_PRIVATE, expected,
-                         timeout, nullptr, 0);
-    // Let the caller poll native exit between timed waits.
-    if (timeout) return;
+                         nullptr, nullptr, 0);
   }
 }
 
@@ -95,9 +94,13 @@ DonorTls::DonorTls(std::size_t logical_id) {
     throw;
   }
   pthread_attr_destroy(&attributes);
+}
+
+void DonorTls::FinishStartup() {
   WaitWhile(Starting);
   debug_.next = debug_threads;
   debug_threads = &debug_;
+  debug_registered_ = true;
 }
 
 boost::context::stack_context DonorTls::AcquireStack(std::size_t bytes) {
@@ -131,7 +134,19 @@ bool DonorTls::ResumeCleanup() {
   assert(pointer_ && CurrentTlsBase() != pointer_);
   SetState(Running);
   while (state_.load(std::memory_order_acquire) == Running) {
-    const int error = pthread_tryjoin_np(handle_, nullptr);
+    // Let native exit wake the join immediately. Bound the wait because a
+    // destructor can yield and need another scheduler resume before exiting.
+    timespec deadline;
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0)
+      throw std::system_error(errno, std::generic_category(),
+                              "reading the TLS cleanup clock");
+    deadline.tv_nsec += 10000;
+    if (deadline.tv_nsec >= 1000000000) {
+      ++deadline.tv_sec;
+      deadline.tv_nsec -= 1000000000;
+    }
+    const int error =
+        pthread_clockjoin_np(handle_, nullptr, CLOCK_MONOTONIC, &deadline);
     if (!error) {
       pointer_ = nullptr;
       debug_.donor_tid = 0;
@@ -141,13 +156,9 @@ bool DonorTls::ResumeCleanup() {
                                 "unmapping TLS donor stack");
       return true;
     }
-    if (error != EBUSY)
+    if (error != ETIMEDOUT)
       throw std::system_error(error, std::generic_category(),
                               "joining TLS donor pthread");
-    // Native exit has no final CoroYield. Poll completion using the public
-    // pthread API, without depending on glibc's private TCB layout.
-    const timespec retry{0, 100000};
-    WaitWhile(Running, &retry);
   }
   return false;
 }

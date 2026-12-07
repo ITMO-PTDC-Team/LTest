@@ -105,8 +105,9 @@ DEFINE_uint64(seed, 0, "Random seed; 0 uses std::random_device");
 
 int RunStrategyRounds(const Opts& opts, Strategy& strategy,
                       const std::function<void()>& run,
-                      const std::vector<CustomRound>& custom_rounds) {
+                      const std::vector<CustomRound>& custom_rounds) try {
   const size_t custom_attempts = custom_rounds.size() * opts.exploration_runs;
+  const size_t rounds = custom_attempts + opts.rounds;
   auto& state = strategy.GetSharedState();
   const std::uint64_t seed = opts.seed ? opts.seed : std::random_device{}();
   state.rng.seed(seed);
@@ -114,16 +115,29 @@ int RunStrategyRounds(const Opts& opts, Strategy& strategy,
   std::mt19937 c_seeds(seed);
   std::cout << "seed = " << seed << '\n';
 
-  AttemptRequest generated;
+  auto finish = [&] {
+    if (opts.expect_failure) {
+      std::cerr << "Expected target failure was not found\n";
+      return ExpectedFailureNotFound;
+    }
+    std::cout << "success!\n";
+    return Success;
+  };
+  if (rounds == 0) return finish();
 
-  for (size_t round = 0; round < custom_attempts + opts.rounds; ++round) {
+  AttemptRequest generated;
+  ForkAttemptRunner runner;
+
+  for (size_t round = 0; round < rounds; ++round) {
     const CustomRound* custom =
         round < custom_attempts ? &custom_rounds[round / opts.exploration_runs]
                                 : nullptr;
     const unsigned c_seed = c_seeds();
 
     auto execute = [&](const AttemptRequest& request) {
-      return RunForkAttempt(request, c_seed, [&] {
+      const bool report_on_success =
+          opts.verbose || request.kind != AttemptKind::Generate;
+      return runner.Run(request, c_seed, report_on_success, [&] {
         // Auxiliary attempts are reported by the parent. Their child-local
         // typed histories/checkers are discarded when the worker exits.
         strategy.StartNextRound(custom);
@@ -249,12 +263,10 @@ int RunStrategyRounds(const Opts& opts, Strategy& strategy,
 
     if (strategy.IsExhausted()) break;
   }
-  if (opts.expect_failure) {
-    std::cerr << "Expected target failure was not found\n";
-    return ExpectedFailureNotFound;
-  }
-  std::cout << "success!\n";
-  return Success;
+  return finish();
+} catch (const std::exception& error) {
+  std::cerr << "LTest infrastructure failure: " << error.what() << '\n';
+  return InfrastructureFailure;
 }
 
 void SetOpts(const DefaultOptions& def) {

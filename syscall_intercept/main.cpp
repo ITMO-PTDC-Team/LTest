@@ -47,10 +47,6 @@ class Test {
 
 target_method(spec::genMainArgs, int, Test, Main, int, char **);
 
-class DummyChecker : public ModelChecker {
- public:
-  bool Check(const std::vector<HistoryEvent> &) override { return true; }
-};
 extern "C" int ltest_main(int argc, char *argv[]) {
   SetOpts(spec::FireAndForgetOptionsOverride::GetOptions());
   gflags::ParseCommandLineFlags(&argc, &argv, true);
@@ -65,10 +61,12 @@ extern "C" int ltest_main(int argc, char *argv[]) {
 
   auto strategy = MakeStrategy<Test, OnlyOneTaskPerThreadVerifier>(
       opts, task_builders, []() { return std::make_unique<Test>(); });
+  // Only the launcher-owned wrapper is constructed here. Target main
+  // runs as the first logical task.
+  strategy->UseSchedulerTlsForTargetConstruction();
   auto run_once = [&] {
     PrettyPrinter pretty_printer;
-    DummyChecker checker;
-    auto scheduler = MakeScheduler(checker, opts, *strategy, pretty_printer);
+    auto scheduler = MakeScheduler(nullptr, opts, *strategy, pretty_printer);
     TrapRun(std::move(scheduler), pretty_printer);
   };
   return RunStrategyRounds(opts, *strategy, run_once);

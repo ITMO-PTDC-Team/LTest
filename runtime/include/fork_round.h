@@ -3,12 +3,19 @@
 #include <functional>
 
 #include "attempt.h"
+#include "shared_buffer.h"
 
 namespace ltest {
-// One worker, one initialized target, one attempt. The request is inherited by
-// fork; the memfd returns the encoded report after blocking waitpid.
-AttemptReport RunForkAttempt(const AttemptRequest& request,
-                             unsigned c_rand_seed,
-                             const std::function<void()>& run);
+// Each attempt forks a fresh worker. Only the report buffer is reused.
+class ForkAttemptRunner {
+ public:
+  ForkAttemptRunner();
+
+  AttemptReport Run(const AttemptRequest& request, unsigned c_rand_seed,
+                    bool report_on_success, const std::function<void()>& run);
+
+ private:
+  Buffer buffer_;
+};
 
 }  // namespace ltest

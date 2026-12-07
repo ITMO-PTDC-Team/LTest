@@ -5,7 +5,9 @@
 #include <map>
 #include <random>
 #include <ranges>
+#include <span>
 #include <unordered_set>
+#include <utility>
 
 #include "../logger.h"
 #include "common.h"
@@ -13,6 +15,8 @@
 #include "event.h"
 
 namespace ltest::wmm {
+
+size_t ChooseReadCandidate(std::span<Event* const> candidates);
 
 class Graph {
  public:
@@ -52,31 +56,35 @@ class Graph {
     event->clock.UniteWith(joinedEvent->clock);
   }
 
-  // TODO: add `ExecutionPolicy` or other way of specifying how to create edges
-  // (Random, BoundedModelChecker, etc.)
   template <class T>
   T AddReadEvent(int location, int threadId, MemoryOrder order) {
     EventId eventId = events.size();
     auto event = new ReadEvent<T>(eventId, nThreads, location, threadId, order);
 
-    // establish po-edge
-    CreatePoEdgeToEvent(event);  // prevInThread --po--> event
+    CreatePoEdgeToEvent(event);
 
-    auto shuffledEvents = GetShuffledReadFromCandidates(event);
-    for (auto readFromEvent : shuffledEvents) {
-      // try reading from `readFromEvent`
-      if (TryCreateRfEdge(readFromEvent, event)) {
-        log() << "Read event " << event->AsString() << " now reads from "
-              << readFromEvent->AsString() << "\n";
-        break;
-      }
+    auto candidates = GetReadFromCandidatesForEvent(event);
+    for (auto remaining = std::span(candidates); !remaining.empty();
+         remaining = remaining.subspan(1)) {
+      const size_t index =
+          remaining.size() > 1 ? ChooseReadCandidate(remaining) : 0;
+      assert(index < remaining.size());
+      if (TryCreateRfEdge(remaining[index], event)) break;
+      std::swap(remaining.front(), remaining[index]);
     }
 
-    assert(event->readFrom != nullptr &&
-           "Read event must have appropriate write event to read from");
-    assert((event->readFrom->IsWrite() || event->readFrom->IsModifyRMW()) &&
-           "Read event must read from write or modifying rmw event");
+    assert(event->GetReadFromEvent() != nullptr &&
+           "Read event must have a consistent write to read from");
     return Event::GetReadValue<T>(event);
+  }
+
+  template <class T>
+  EventId AddInitialWriteEvent(T value) {
+    // Use the thread-independent initial write's ID as the location ID.
+    EventId location = events.size();
+    events.push_back(new WriteEvent<T>(location, nThreads, location, -1,
+                                       MemoryOrder::Relaxed, value));
+    return location;
   }
 
   template <class T>
@@ -122,8 +130,10 @@ class Graph {
     for (auto readFromEvent : shuffledEvents) {
       // try reading from `readFromEvent`
       if (TryCreateRfEdge(readFromEvent, event)) {
-        log() << "RMW event " << event->AsString() << " now reads from "
-              << readFromEvent->AsString() << "\n";
+        if (auto& logger = log(); logger.verbose) {
+          logger << "RMW event " << event->AsString() << " now reads from "
+                 << readFromEvent->AsString() << "\n";
+        }
         break;
       }
     }
@@ -150,8 +160,10 @@ class Graph {
     auto shuffledEvents = GetShuffledReadFromCandidates(event);
     for (auto readFromEvent : shuffledEvents) {
       if (TryCreateRfEdge(readFromEvent, event)) {
-        log() << "Unconditional RMW event " << event->AsString()
-              << " now reads from " << readFromEvent->AsString() << "\n";
+        if (auto& logger = log(); logger.verbose) {
+          logger << "Unconditional RMW event " << event->AsString()
+                 << " now reads from " << readFromEvent->AsString() << "\n";
+        }
         break;
       }
     }
@@ -161,6 +173,12 @@ class Graph {
     assert((event->readFrom->IsWrite() || event->readFrom->IsModifyRMW()) &&
            "RMW event must read from write or modifying rmw event");
     return Event::GetReadValue<T>(event);
+  }
+
+  void Print(Logger& logger) const {
+    if (logger.verbose) {
+      Print<Logger>(logger);
+    }
   }
 
   template <typename Out>
@@ -179,16 +197,19 @@ class Graph {
   }
 
  private:
-  std::vector<Event*> GetShuffledReadFromCandidates(Event* event) {
-    // Shuffle events to randomize the order of read-from edges
-    // and allow for more non-sc behaviours
+  std::vector<Event*> GetReadFromCandidatesForEvent(Event* event) {
     auto filteredEventsView =
         events | std::views::filter([event](Event* e) {
           return ((e->IsWrite() || e->IsModifyRMW()) &&
                   e->location == event->location && e != event);
         });
-    std::vector<Event*> shuffledEvents(filteredEventsView.begin(),
-                                       filteredEventsView.end());
+    return {filteredEventsView.begin(), filteredEventsView.end()};
+  }
+
+  std::vector<Event*> GetShuffledReadFromCandidates(Event* event) {
+    // Shuffle events to randomize the order of read-from edges
+    // and allow for more non-sc behaviours
+    auto shuffledEvents = GetReadFromCandidatesForEvent(event);
     std::ranges::shuffle(shuffledEvents, gen);
 
     return shuffledEvents;
@@ -202,6 +223,12 @@ class Graph {
     assert(write->location == read->location &&
            "Write and Read events must be of the same location");
 
+    if ((read->order == MemoryOrder::Plain ||
+         write->order == MemoryOrder::Plain) &&
+        !write->HappensBefore(read)) {
+      return false;
+    }
+
     StartSnapshot();
 
     // establish rf-edge
@@ -209,27 +236,15 @@ class Graph {
     // remember the event we read from
     read->SetReadFromEvent(write);
 
-    // update the clock if synchronized-with relation has appeared
-    // and save the old clock in case snapshot is discarded
-    VectorClock oldClock;
-    bool isClockUpdated = false;
-
-    // update the last seq-cst write event in case of successful RMW event
-    // and save the old value in case snapshot is discarded
-    EventId oldLastSeqCstWriteEvent = lastSeqCstWriteEvents[read->location];
-
-    // Applying rel-acq semantics via establishing synchronized-with (SW)
-    // relation
-    if (read->IsAtLeastAcquire() && write->IsAtLeastRelease() &&
-        // TODO: maybe somehow get rid of the sc-edges instead?
-        !(read->IsSeqCst() &&
-          write->IsSeqCst())  // this case no need to consider, because we have
-                              // sc edges instead
-    ) {
-      isClockUpdated = true;
-      // save the old clock
-      oldClock = read->clock;
-      // instantitate a SW (synchronized-with) relation
+    // Seq-cst pairs use the SC edge instead of the release/acquire clock join.
+    const bool synchronizes = read->IsAtLeastAcquire() &&
+                              write->IsAtLeastRelease() &&
+                              !(read->IsSeqCst() && write->IsSeqCst());
+    const bool updatesClock =
+        synchronizes ||
+        (read->IsSeqCst() && GetLastSeqCstWriteEventId(read->location) != -1);
+    auto oldClock = updatesClock ? read->clock : VectorClock{};
+    if (synchronizes) {
       read->clock.UniteWith(write->clock);
     }
 
@@ -271,10 +286,6 @@ class Graph {
         CreateSeqCstReadWriteCoherenceEdges(write, read);
         // Seq-Cst / MO Consistency (if locations match)
         CreateSeqCstConsistencyEdges(read);  // prevScCstWrite --mo--> event
-
-        // update last seq_cst write (will be restored in case of snapshot
-        // discard)
-        lastSeqCstWriteEvents[read->location] = read->id;
       }
 
       // Write-Read Coherence
@@ -290,30 +301,30 @@ class Graph {
       CreateWriteWriteCoherenceEdges(read);
     }
 
-    bool isConsistent = IsConsistent();
-    if (isConsistent) {
+    if (IsConsistent()) {
+      if (read->IsSeqCst() && read->IsModifyRMW()) {
+        lastSeqCstWriteEvents[read->location] = read->id;
+      }
       log() << "Consistent graph:" << "\n";
       Print(log());
       // preserve added edges and other modifications
       ApplySnapshot();
-    } else {
-      log() << "Not consistent graph:" << "\n";
-      Print(log());
-      // removes all added edges
-      log() << "Discarding snapshot" << "\n";
-      DiscardSnapshot();
-      // remove rf-edge
-      read->SetReadFromEvent(nullptr);
-      // restore old clock if necessary
-      if (isClockUpdated) {
-        read->clock = oldClock;
-      }
-      // restore last seq-cst write event
-      lastSeqCstWriteEvents[read->location] = oldLastSeqCstWriteEvent;
-      Print(log());
+      return true;
     }
 
-    return isConsistent;
+    log() << "Not consistent graph:\n";
+    Print(log());
+    // removes all added edges
+    log() << "Discarding snapshot" << "\n";
+    DiscardSnapshot();
+    // remove rf-edge
+    read->SetReadFromEvent(nullptr);
+    if (updatesClock) {
+      read->clock = std::move(oldClock);
+    }
+    Print(log());
+
+    return false;
   }
 
   // ===== Methods to create general graph edges =====
@@ -484,6 +495,9 @@ class Graph {
   // W'_x --hb--> W_x  =>  W'_x --mo--> W_x
   void CreateWriteWriteCoherenceEdges(Event* event) {
     assert(event->IsWriteOrRMW());
+    EventId initialWriteId = event->location;
+    assert(initialWriteId >= 0 && initialWriteId < event->id);
+    AddEdge(EdgeType::MO, initialWriteId, event->id);
 
     IterateThroughMostRecentEventsByPredicate(
         [event](Event* otherEvent) -> bool {
@@ -647,14 +661,16 @@ class Graph {
       stack.push_back({e, false});
 
       while (!stack.empty()) {
-        auto [event, considred] = stack.back();
+        auto [event, considered] = stack.back();
         EventId eventId = event->id;
 
         stack.pop_back();
-        if (considred) {
+        if (considered) {
           colors[eventId] = VISITED;
           continue;
         }
+        if (colors[eventId] == VISITED) continue;
+        colors[eventId] = IN_STACK;
         stack.push_back(
             {event,
              true});  // next time we take it out, we do not traverse its edges
@@ -664,7 +680,6 @@ class Graph {
           if (edge.type != EdgeType::MO) continue;
           if (colors[edge.to] == NOT_VISITED) {
             stack.push_back({events[edge.to], false});
-            colors[edge.to] = IN_STACK;
           } else if (colors[edge.to] == IN_STACK) {
             // cycle detected
             return false;

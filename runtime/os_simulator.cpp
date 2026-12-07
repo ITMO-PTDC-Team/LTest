@@ -2,6 +2,7 @@
 
 #include <pthread.h>
 
+#include "thread_tls.h"
 #include "wmm/wmm.h"
 
 namespace ltest {
@@ -51,6 +52,7 @@ bool OSSimulator::UpdateOSState(size_t thread) {
                              id, 0, threads.size(), report.ordering.size(),
                              threads[thread].back()->GetId());
                          threads.emplace_back();
+                         StartLogicalThreadTls(threads.size() - 1);
                          if (wmm::wmm_enabled) {
                            wmm::ExecutionGraph::GetInstance().OnThreadCreated(
                                thread, threads.size() - 1);

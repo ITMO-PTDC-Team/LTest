@@ -102,6 +102,7 @@ void RemoveOperations(AttemptRequest&, const std::unordered_set<int>& removed);
 struct AttemptSession {
   const AttemptRequest& request;
   AttemptReport& report;
+  bool report_on_success;
 
   [[nodiscard]] const OperationDescription* Source(int id) const {
     for (auto& op : request.operations)

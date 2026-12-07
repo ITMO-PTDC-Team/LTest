@@ -16,6 +16,9 @@ class DonorTls {
   explicit DonorTls(std::size_t logical_id);
   DonorTls(const DonorTls&) = delete;
   DonorTls& operator=(const DonorTls&) = delete;
+  void WaitUntilParked() {
+    if (!debug_registered_) FinishStartup();
+  }
   [[nodiscard]] void* ThreadPointer() const;
   DebugThread& DebugInfo() { return debug_; }
   void RequestCleanup();
@@ -31,7 +34,8 @@ class DonorTls {
   static void* Start(void* argument);
   static thread_local DonorTls* zombie_;
   void SetState(State next);
-  void WaitWhile(State expected, const timespec* timeout = nullptr);
+  void WaitWhile(State expected);
+  void FinishStartup();
 
   std::atomic<int> state_{Starting};
   pthread_t handle_{};
@@ -40,6 +44,7 @@ class DonorTls {
   boost::context::stack_context stack_{};
   std::size_t native_mapping_size_ = 0;
   bool stack_in_use_ = false;
+  bool debug_registered_ = false;
   DebugThread debug_;
 };
 

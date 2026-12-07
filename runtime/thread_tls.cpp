@@ -4,7 +4,9 @@
 
 #include <exception>
 #include <memory>
+#include <new>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -30,20 +32,41 @@ struct ThreadTlsState {
   std::vector<std::unique_ptr<DonorTls>> threads;
 };
 
-}  // namespace
+DonorTls& AllocateDonor(ThreadTlsState& state,
+                                     std::size_t index) {
+  if (CurrentTlsBase() != state.native)
+    throw std::runtime_error("TLS allocation requires scheduler TLS");
+  if (state.threads.size() <= index) state.threads.resize(index + 1);
+  auto& donor = state.threads[index];
+  donor = std::make_unique<DonorTls>(index);
+  return *donor;
+}
 
-DonorTls& GetLogicalThreadTls(std::size_t index) {
+DonorTls& FindOrStartDonor(std::size_t index) {
   // Each attempt runs in a fresh child. Keep records until _exit, including
   // those still referenced by parked donors when an exception unwinds.
   static auto* state = new ThreadTlsState();
-  if (state->threads.size() <= index) state->threads.resize(index + 1);
-  auto& donor = state->threads[index];
-  if (!donor) {
-    if (CurrentTlsBase() != state->native)
-      throw std::runtime_error("TLS allocation requires scheduler TLS");
-    donor = std::make_unique<DonorTls>(index);
+  if (index < state->threads.size()) {
+    if (auto* donor = state->threads[index].get()) return *donor;
   }
-  return *donor;
+  return AllocateDonor(*state, index);
+}
+
+}  // namespace
+
+void StartLogicalThreadTls(std::size_t thread) {
+  // A launch failure remains an error only if the round uses this TLS.
+  try {
+    FindOrStartDonor(thread);
+  } catch (const std::bad_alloc&) {
+  } catch (const std::system_error&) {
+  }
+}
+
+DonorTls& GetLogicalThreadTls(std::size_t index) {
+  auto& donor = FindOrStartDonor(index);
+  donor.WaitUntilParked();
+  return donor;
 }
 
 void RunWithLogicalThreadTls(std::size_t thread,

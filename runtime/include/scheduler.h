@@ -171,6 +171,9 @@ struct Strategy {
 
   void SetAllowNewTasks(bool v) { allow_new_tasks_ = v; }
   bool AllowNewTasks() const { return allow_new_tasks_; }
+  void UseSchedulerTlsForTargetConstruction() {
+    construct_target_on_scheduler_ = true;
+  }
 
   virtual ~Strategy();
 
@@ -221,6 +224,7 @@ struct Strategy {
   ltest::wmm::ExecutionGraph& wmm_graph =
       ltest::wmm::ExecutionGraph::GetInstance();
   bool allow_new_tasks_ = true;
+  bool construct_target_on_scheduler_ = false;
 };
 
 template <typename TargetObj, StrategyTaskVerifier Verifier>
@@ -591,10 +595,14 @@ struct BaseStrategyWithThreads : public Strategy, OSSimulator {
 
  private:
   void ConstructTarget() {
-    RunWithLogicalThreadTls(0, [&] {
+    auto construct = [&] {
       TargetConstructionGuard target_construction_guard;
       state = target_factory();
-    });
+    };
+    if (construct_target_on_scheduler_)
+      construct();
+    else
+      RunWithLogicalThreadTls(0, construct);
   }
 };
 
@@ -793,7 +801,7 @@ static inline void AppendDrainedDualEvents(AttemptReport& report,
 // StrategyScheduler generates ordinary histories and checks them with the
 // ModelChecker. Each Run executes one attempt in a fresh worker.
 struct StrategyScheduler : public Scheduler {
-  StrategyScheduler(Strategy& sched_class, ModelChecker& checker,
+  StrategyScheduler(Strategy& sched_class, ModelChecker* checker,
                     PrettyPrinter& pretty_printer, size_t max_tasks,
                     DeadlockPolicy deadlock_policy = DeadlockPolicy::Fail)
       : strategy(sched_class),
@@ -907,6 +915,11 @@ struct StrategyScheduler : public Scheduler {
                           !block_manager.HasTimedWait() &&
                           !HasPendingExternalIo();
     }
+    // External launches have no model checker. Quiet successes need no
+    // typed history or formatted report.
+    if (!checker && !session.report_on_success && !HasTestFailure() &&
+        !deadlock_detected)
+      return;
     for (auto& op : report.operations) {
       auto task = strategy.GetTask(op.id);
       if (!task) continue;
@@ -922,7 +935,7 @@ struct StrategyScheduler : public Scheduler {
       report.result = AssertionFailure;
       return;
     }
-    if (!checker.Check(seq)) {
+    if (checker && !checker->Check(seq)) {
       report.result = NonLinearizable;
       return;
     }
@@ -935,7 +948,7 @@ struct StrategyScheduler : public Scheduler {
 
  private:
   Strategy& strategy;
-  ModelChecker& checker;
+  ModelChecker* checker;
   PrettyPrinter& pretty_printer;
   size_t max_tasks;
   DeadlockPolicy deadlock_policy;

@@ -9,12 +9,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <type_traits>
 
 #include "include/coro_ctx_guard.h"
-#include "include/shared_buffer.h"
 #include "include/wmm/wmm.h"
 
 namespace ltest {
@@ -147,17 +147,6 @@ AttemptReport DecodeReport(std::span<const std::uint8_t> bytes) {
   return q;
 }
 
-void WriteReport(Buffer& buffer, const AttemptReport& report) {
-  auto bytes = EncodeReport(report);
-  buffer.Reserve(bytes.size());
-  std::memcpy(buffer.mapping, bytes.data(), bytes.size());
-}
-
-AttemptReport ReadReport(const Buffer& buffer) {
-  auto* begin = static_cast<std::uint8_t*>(buffer.mapping);
-  return DecodeReport({begin, buffer.capacity});
-}
-
 AttemptReport Fail(const std::string& message) {
   AttemptReport report;
   report.result = InfrastructureFailure;
@@ -181,12 +170,19 @@ void FlushOutput() {
 
 }  // namespace
 
-AttemptReport RunForkAttempt(const AttemptRequest& request,
-                             unsigned c_rand_seed,
-                             const std::function<void()>& run) {
+ForkAttemptRunner::ForkAttemptRunner() : buffer_(sizeof(std::size_t)) {
+  std::construct_at(static_cast<std::size_t*>(buffer_.fixed));
+}
+
+AttemptReport ForkAttemptRunner::Run(const AttemptRequest& request,
+                                     unsigned c_rand_seed,
+                                     bool report_on_success,
+                                     const std::function<void()>& run) {
   SchedCtxGuard guard;
   try {
-    Buffer buffer;
+    // The parent resets the size before fork and reads it after waitpid.
+    auto& report_size = *static_cast<std::size_t*>(buffer_.fixed);
+    report_size = 0;
     FlushOutput();
 
     const pid_t child = fork();
@@ -197,13 +193,18 @@ AttemptReport RunForkAttempt(const AttemptRequest& request,
 
       try {
         AttemptReport report;
-        AttemptSession session{request, report};
+        AttemptSession session{request, report, report_on_success};
         attempt_session = &session;
         if (wmm::wmm_enabled)
           wmm::ExecutionGraph::GetInstance().Seed(c_rand_seed);
         run();
 
-        WriteReport(buffer, report);
+        if (report_on_success || report.result != Success) {
+          auto bytes = EncodeReport(report);
+          buffer_.Reserve(bytes.size());
+          std::memcpy(buffer_.mapping, bytes.data(), bytes.size());
+          report_size = bytes.size();
+        }
         ExitWorker(report.result);
       } catch (const std::exception& error) {
         ExitWorker(Fail(error.what()).result);
@@ -223,14 +224,20 @@ AttemptReport RunForkAttempt(const AttemptRequest& request,
       return Fail("child signal=" + std::to_string(WTERMSIG(status)));
     if (!WIFEXITED(status)) return Fail("child did not exit normally");
 
-    struct stat info{};
-    if (fstat(buffer.fd, &info)) return Fail("reading memfd size failed");
-
     const int result = WEXITSTATUS(status);
+    const size_t size = report_size;
     AttemptReport report;
-    if (info.st_size > 0) {
-      buffer.Map(info.st_size);
-      report = ReadReport(buffer);
+    if (size > 0) {
+      if (size > buffer_.capacity) {
+        struct stat info{};
+        if (fstat(buffer_.fd, &info)) return Fail("reading memfd size failed");
+        const auto file_size = static_cast<size_t>(info.st_size);
+        if (file_size < buffer_.offset || file_size - buffer_.offset < size)
+          return Fail("invalid report size");
+        buffer_.Map(file_size - buffer_.offset);
+      }
+      report = DecodeReport(
+          {static_cast<const std::uint8_t*>(buffer_.mapping), size});
     } else if (result != Success) {
       return Fail("child exited without a report");
     }

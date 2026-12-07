@@ -209,7 +209,7 @@ std::unique_ptr<Strategy> MakeStrategy(
   }
 }
 
-inline std::unique_ptr<Scheduler> MakeScheduler(ModelChecker &checker,
+inline std::unique_ptr<Scheduler> MakeScheduler(ModelChecker *checker,
                                                 const Opts &opts,
                                                 Strategy &strategy,
                                                 PrettyPrinter &pretty_printer) {
@@ -302,7 +302,7 @@ int Run(int argc, char *argv[], std::vector<CustomRound> custom_rounds = {}) {
                                         typename Spec::linear_spec_equals_t>;
     lchecker_t checker{Spec::linear_spec_t::GetMethods(),
                        typename Spec::linear_spec_t{}};
-    auto scheduler = MakeScheduler(checker, opts, *strategy, pretty_printer);
+    auto scheduler = MakeScheduler(&checker, opts, *strategy, pretty_printer);
     TrapRun(std::move(scheduler), pretty_printer);
   };
   return RunStrategyRounds(opts, *strategy, run_once, custom_rounds);

@@ -9,8 +9,10 @@ class DonorTls;
 
 void* CurrentTlsBase() noexcept;
 
-// Donor storage is created on first use in a forked worker and lives until
-// child _exit, including records still used by parked native threads.
+// Start the donor in the forked worker without waiting for it to park.
+void StartLogicalThreadTls(std::size_t thread);
+// Wait for the donor to park before exposing its TLS or debugger record.
+// Donor storage lives until child _exit.
 DonorTls& GetLogicalThreadTls(std::size_t thread);
 void RunWithLogicalThreadTls(std::size_t thread,
                              const std::function<void()>& function);

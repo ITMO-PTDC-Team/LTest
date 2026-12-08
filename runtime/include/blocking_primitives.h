@@ -1,11 +1,14 @@
 #pragma once
+#include <cerrno>
 #include <iostream>
 #include <memory_resource>
 #include <mutex>
 #include <variant>
 
+#include "../context/donor_tls.h"
 #include "block_manager.h"
 #include "lib.h"
+#include "thread_tls.h"
 #include "verifying_macro.h"
 
 namespace ltest {
@@ -119,6 +122,82 @@ struct recursive_mutex {
 
   int owner_{-1};
   unsigned int depth_{0};
+};
+
+struct robust_mutex {
+  enum class LockMode { Wait, Try, Timed };
+
+  explicit robust_mutex(int type) : type_(type) {}
+
+  int lock(LockMode mode = LockMode::Wait) {
+    if (owner_ == this_thread_id && type_ == PTHREAD_MUTEX_RECURSIVE) {
+      ++depth_;
+      return 0;
+    }
+    if (owner_ != -1 && mode == LockMode::Try) return EBUSY;
+    if (owner_ == this_thread_id && type_ == PTHREAD_MUTEX_ERRORCHECK) {
+      return EDEADLK;
+    }
+    const bool timed = mode == LockMode::Timed;
+    while (owner_ != -1) {
+      this_coro->SetBlocked({addr(), owner_}, timed);
+      CoroCtxGuard guard;
+      CoroYield();
+      if (timed && this_coro->WasTimedOut()) return ETIMEDOUT;
+    }
+    if (state_ == State::Unrecoverable) return ENOTRECOVERABLE;
+    GetLogicalThreadTls(this_thread_id).TrackRobustMutex(*this);
+    owner_ = this_thread_id;
+    depth_ = 1;
+    const bool owner_died = state_ == State::OwnerDied;
+    if (owner_died) state_ = State::Inconsistent;
+    CoroCtxGuard guard;
+    CoroYield();
+    return owner_died ? EOWNERDEAD : 0;
+  }
+
+  int unlock() {
+    if (owner_ != this_thread_id) return EPERM;
+    if (--depth_ == 0) {
+      GetLogicalThreadTls(this_thread_id).UntrackRobustMutex(*this);
+      if (state_ == State::Inconsistent) state_ = State::Unrecoverable;
+      Release();
+      CoroCtxGuard guard;
+      CoroYield();
+    }
+    return 0;
+  }
+
+  int consistent() {
+    if (owner_ != this_thread_id || state_ != State::Inconsistent) return EINVAL;
+    state_ = State::Consistent;
+    return 0;
+  }
+
+  bool IsLocked() const { return owner_ != -1; }
+
+ private:
+  friend class DonorTls;
+
+  void OnOwnerExit() {
+    assert(IsLocked());
+    state_ = State::OwnerDied;
+    depth_ = 0;
+    Release();
+  }
+
+  void Release() {
+    owner_ = -1;
+    block_manager.UnblockAllOn(addr());
+  }
+
+  std::intptr_t addr() const { return reinterpret_cast<std::intptr_t>(&owner_); }
+
+  enum class State { Consistent, OwnerDied, Inconsistent, Unrecoverable };
+  State state_ = State::Consistent;
+  int type_;
+  int owner_ = -1;
+  unsigned int depth_ = 0;
 };
 
 struct condition_variable {
@@ -266,6 +345,8 @@ inline std::pmr::monotonic_buffer_resource pthread_mock_resource(1000);
 inline std::pmr::unordered_map<pthread_mutex_t *,
                                std::variant<mutex, recursive_mutex>>
     mutexes(&pthread_mock_resource);
+inline std::pmr::unordered_map<pthread_mutex_t *, robust_mutex> robust_mutexes(
+    &pthread_mock_resource);
 inline std::pmr::unordered_map<pthread_rwlock_t *,
                                std::variant<shared_mutex>>
     shared_mutexes(&pthread_mock_resource);

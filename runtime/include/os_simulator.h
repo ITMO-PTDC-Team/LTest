@@ -3,6 +3,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <variant>
 
 #include "lib.h"
@@ -18,8 +19,11 @@ struct CreatedThreadInfo {
 };
 
 struct JoinThreadInfo {
+  enum class Mode { Wait, Try, Timed, Poll };
   uint64_t thread_id;
   void** retval;
+  Mode mode;
+  int* result;
 };
 
 extern uint64_t current_max_thread_id;
@@ -30,7 +34,10 @@ inline std::string GetThreadResultToString(const ValueWrapper&) {
 }
 
 class OSSimulator {
-  std::unordered_map<uint64_t, std::pair<uint64_t, void**>> join_pairs;
+  std::unordered_map<uint64_t, JoinThreadInfo> join_pairs;
+  std::unordered_set<uint64_t> joined_threads;
+
+  void CompleteJoin(size_t thread, const JoinThreadInfo& info);
 
  public:
   virtual ~OSSimulator() = default;

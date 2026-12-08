@@ -57,7 +57,8 @@ class Graph {
   }
 
   template <class T>
-  T AddReadEvent(int location, int threadId, MemoryOrder order) {
+  T AddReadEvent(int location, int threadId, MemoryOrder order,
+                 VectorClock* visibility = nullptr) {
     EventId eventId = events.size();
     auto event = new ReadEvent<T>(eventId, nThreads, location, threadId, order);
 
@@ -69,13 +70,20 @@ class Graph {
       const size_t index =
           remaining.size() > 1 ? ChooseReadCandidate(remaining) : 0;
       assert(index < remaining.size());
-      if (TryCreateRfEdge(remaining[index], event)) break;
+      if (TryCreateRfEdge(remaining[index], event, visibility)) break;
       std::swap(remaining.front(), remaining[index]);
     }
 
     assert(event->GetReadFromEvent() != nullptr &&
            "Read event must have a consistent write to read from");
+    if (visibility) {
+      visibility->UniteWith(event->GetReadFromEvent()->clock);
+    }
     return Event::GetReadValue<T>(event);
+  }
+
+  const VectorClock& ThreadClock(int threadId) const {
+    return events[eventsPerThread[threadId].back()]->clock;
   }
 
   template <class T>
@@ -217,7 +225,8 @@ class Graph {
 
   // Tries to create a read-from edge between `write` and `read` events (write
   // --rf--> read). Returns `true` if edge was created, `false` otherwise.
-  bool TryCreateRfEdge(Event* write, Event* read) {
+  bool TryCreateRfEdge(Event* write, Event* read,
+                       const VectorClock* visibility = nullptr) {
     assert(write->IsWriteOrRMW() && read->IsReadOrRMW() &&
            "Write and Read events must be of correct type");
     assert(write->location == read->location &&
@@ -260,7 +269,7 @@ class Graph {
       }
 
       // Write-Read Coherence
-      CreateWriteReadCoherenceEdges(write, read);
+      CreateWriteReadCoherenceEdges(write, read, visibility);
 
       // Read-Read Coherence
       CreateReadReadCoherenceEdges(write, read);
@@ -413,7 +422,8 @@ class Graph {
   //               rf  =>    \          rf
   //               |          \         |
   //              W_x          --mo--> W_x
-  void CreateWriteReadCoherenceEdges(Event* write, Event* read) {
+  void CreateWriteReadCoherenceEdges(Event* write, Event* read,
+                                     const VectorClock* visibility = nullptr) {
     assert(write->IsWriteOrRMW() && read->IsReadOrRMW() &&
            "Write and read events must be of correct type");
     assert(write->location == read->location &&
@@ -421,13 +431,23 @@ class Graph {
     assert(read->GetReadFromEvent() == write &&
            "Read event must read-from the write event");
 
+    // Futex visibility applies only to this location's modification order.
+    // Keep the event clock for happens-before and subsequent reads unchanged.
+    VectorClock mergedClock;
+    const auto* visibleClock = &read->clock;
+    if (visibility) {
+      mergedClock = read->clock;
+      mergedClock.UniteWith(*visibility);
+      visibleClock = &mergedClock;
+    }
+
     IterateThroughMostRecentEventsByPredicate(
-        [write, read](Event* otherEvent) -> bool {
+        [write, read, visibleClock](Event* otherEvent) -> bool {
           return (read->id != otherEvent->id &&
                   write->id != otherEvent->id &&  // not the same events
                   (otherEvent->IsWrite() || otherEvent->IsModifyRMW()) &&
                   otherEvent->location == read->location &&
-                  otherEvent->HappensBefore(read));
+                  otherEvent->clock.IsSubsetOf(*visibleClock));
         },
         [this, write](Event* otherEvent) -> void {
           // establish mo edge

@@ -19,6 +19,7 @@
 #include "runtime/include/lib.h"
 #include "runtime/include/logger.h"
 #include "runtime/include/verifying_macro.h"
+#include "runtime/include/wmm_runtime.h"
 #include "runtime/io.h"
 
 namespace io = ltest::io;
@@ -39,25 +40,31 @@ static int ltest_sleep(long *result) {
   return 0;
 }
 
+static bool FutexMatches(void *addr, long expected) {
+  return ltest::wmm::ReadFutexWord(addr) == static_cast<uint32_t>(expected);
+}
+
 static int ltest_futex(long arg0, long arg1, long arg2, long arg3, long arg4,
                        long arg5, long *result) {
   debug(stderr, "caught futex(0x%lx, %ld), val: %ld\n", (unsigned long)arg0,
         arg1, arg2);
+  auto *word = reinterpret_cast<void *>(arg0);
   arg1 = arg1 & FUTEX_CMD_MASK;
   if (arg1 == FUTEX_WAIT || arg1 == FUTEX_WAIT_BITSET) {
     const auto *timeout = reinterpret_cast<const timespec *>(arg3);
-    if (timeout && (timeout->tv_sec < 0 || timeout->tv_nsec < 0 ||
-                    timeout->tv_nsec >= 1000000000)) {
+    if ((arg0 & 3) ||
+        (timeout && (timeout->tv_sec < 0 || timeout->tv_nsec < 0 ||
+                     timeout->tv_nsec >= 1000000000))) {
       *result = -EINVAL;
       return 0;
     }
-    auto fstate = ltest::BlockState{arg0, arg2};
-    if (fstate.CanBeBlocked()) {
+    if (FutexMatches(word, arg2)) {
       // Zero deadlines remain polls. Positive finite waits can be notified or
       // selected for expiration at a scheduling boundary.
       const bool poll =
           timeout && timeout->tv_sec == 0 && timeout->tv_nsec == 0;
-      if (!poll) ltest::this_coro->SetBlocked(fstate, timeout != nullptr);
+      if (!poll)
+        ltest::this_coro->SetBlocked({arg0, arg2}, timeout != nullptr);
       ltest::CoroCtxGuard guard;
       CoroYield();
       *result = poll || ltest::this_coro->WasTimedOut() ? -ETIMEDOUT : 0;
@@ -66,16 +73,17 @@ static int ltest_futex(long arg0, long arg1, long arg2, long arg3, long arg4,
     }
   } else if (arg1 == FUTEX_WAKE || arg1 == FUTEX_WAKE_BITSET) {
     debug(stderr, "caught wake\n");
+    ltest::wmm::PublishFutexWord(word);
     *result = ltest::block_manager.UnblockOn(arg0, arg2);
   } else if (arg1 == FUTEX_REQUEUE || arg1 == FUTEX_CMP_REQUEUE) {
     const auto wakes = static_cast<std::int32_t>(arg2);
     const auto requeues = static_cast<std::int32_t>(arg3);
     if ((arg0 & 3) || (arg4 & 3) || wakes < 0 || requeues < 0) {
       *result = -EINVAL;
-    } else if (arg1 == FUTEX_CMP_REQUEUE &&
-               !ltest::BlockState{arg0, arg5}.CanBeBlocked()) {
+    } else if (arg1 == FUTEX_CMP_REQUEUE && !FutexMatches(word, arg5)) {
       *result = -EAGAIN;
     } else {
+      ltest::wmm::PublishFutexWord(word);
       *result = ltest::block_manager.RequeueOn(arg0, arg4, wakes, requeues);
     }
   } else {

@@ -50,6 +50,9 @@ class ExecutionGraph {
     return it->second.id;
   }
 
+  std::optional<uint32_t> ReadFutexWord(void* addr, int threadId);
+  void PublishFutexWord(void* addr, int threadId);
+
   void ForgetStorage(uintptr_t addr, uint64_t size) {
     auto first = locationByAddr.lower_bound(addr);
     auto last = first;
@@ -167,8 +170,16 @@ class ExecutionGraph {
     int id;
     size_t size;
   };
+  struct FutexLocation {
+    Location atomic;
+    size_t offset;
+  };
+  std::optional<FutexLocation> FindFutexLocation(void* addr) const;
+
   std::map<uintptr_t, Location> locationByAddr;
   std::unordered_map<uintptr_t, uint64_t> heapSizes;
+  // Use the graph's location ID so a reused address starts with fresh state.
+  std::map<std::pair<EventId, size_t>, VectorClock> futexVisibility;
   Graph graph;
 };
 

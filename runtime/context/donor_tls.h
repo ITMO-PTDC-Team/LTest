@@ -4,10 +4,13 @@
 
 #include <atomic>
 #include <boost/context/stack_context.hpp>
+#include <vector>
 
 #include "../include/debugger.h"
 
 namespace ltest {
+
+struct robust_mutex;
 
 // Resume native cleanup only after switching away from this TLS. A cleanup
 // yield hands execution back to the scheduler until the next logical resume.
@@ -24,6 +27,8 @@ class DonorTls {
   void RequestCleanup();
   bool CleanupRequested() const { return cleanup_requested_; }
   bool ResumeCleanup();
+  void TrackRobustMutex(robust_mutex& mutex);
+  void UntrackRobustMutex(robust_mutex& mutex);
   boost::context::stack_context AcquireStack(std::size_t bytes);
   bool ReleaseStack(const boost::context::stack_context& stack) noexcept;
   static bool YieldCleanup();
@@ -46,6 +51,7 @@ class DonorTls {
   bool stack_in_use_ = false;
   bool debug_registered_ = false;
   DebugThread debug_;
+  std::vector<robust_mutex*> held_robust_mutexes_;
 };
 
 }  // namespace ltest

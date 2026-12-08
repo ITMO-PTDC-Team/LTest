@@ -6,6 +6,7 @@
 #include <sys/syscall.h>
 #include <time.h>
 
+#include <algorithm>
 #include <boost/context/protected_fixedsize_stack.hpp>
 #include <boost/context/stack_traits.hpp>
 #include <cassert>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <system_error>
 
+#include "../include/blocking_primitives.h"
 #include "../include/coro_ctx_guard.h"
 #include "../include/fiber_stack.h"
 #include "../include/thread_tls.h"
@@ -129,6 +131,17 @@ void DonorTls::RequestCleanup() {
   cleanup_requested_ = true;
 }
 
+void DonorTls::TrackRobustMutex(robust_mutex& mutex) {
+  held_robust_mutexes_.push_back(&mutex);
+}
+
+void DonorTls::UntrackRobustMutex(robust_mutex& mutex) {
+  const auto it = std::find(held_robust_mutexes_.begin(),
+                            held_robust_mutexes_.end(), &mutex);
+  assert(it != held_robust_mutexes_.end());
+  held_robust_mutexes_.erase(it);
+}
+
 bool DonorTls::ResumeCleanup() {
   if (!cleanup_requested_) return true;
   assert(pointer_ && CurrentTlsBase() != pointer_);
@@ -154,6 +167,10 @@ bool DonorTls::ResumeCleanup() {
       if (munmap(stack_.sp, native_mapping_size_) != 0)
         throw std::system_error(errno, std::generic_category(),
                                 "unmapping TLS donor stack");
+      // TLS destructors have finished. Mark locks the logical thread still
+      // owns before the scheduler reports the thread as returned.
+      for (auto* mutex : held_robust_mutexes_) mutex->OnOwnerExit();
+      held_robust_mutexes_.clear();
       return true;
     }
     if (error != ETIMEDOUT)

@@ -7,6 +7,9 @@ namespace ltest::wmm {
 // Plain loads and stores share the width-specific hook ABI with atomics.
 inline constexpr int kPlainAccess = -1;
 
+uint32_t ReadFutexWord(void* addr);
+void PublishFutexWord(void* addr);
+
 /// Operation codes shared by the LLVM pass and WMM runtime.
 enum class AtomicRmwOp : int {
   FetchAdd = 0,

@@ -17,6 +17,22 @@ using ltest::wmm::MemoryOrder;
 using ltest::wmm::WmmUtils;
 using ltest::wmm::kPlainAccess;
 
+uint32_t ltest::wmm::ReadFutexWord(void* addr) {
+  if (wmm_enabled && this_coro) {
+    if (auto word =
+            ExecutionGraph::GetInstance().ReadFutexWord(addr, this_thread_id)) {
+      return *word;
+    }
+  }
+  return __atomic_load_n(static_cast<uint32_t*>(addr), __ATOMIC_RELAXED);
+}
+
+void ltest::wmm::PublishFutexWord(void* addr) {
+  if (wmm_enabled && this_coro) {
+    ExecutionGraph::GetInstance().PublishFutexWord(addr, this_thread_id);
+  }
+}
+
 namespace {
 
 bool CanTrackStorage() {
@@ -176,8 +192,55 @@ void ltest::wmm::ExecutionGraph::Reset(int nThreads) {
   log() << "Reset Graph: threads=" << nThreads << "\n";
   locationByAddr.clear();
   heapSizes.clear();
+  futexVisibility.clear();
   graph.Reset(nThreads);
   graph.Print(log());
+}
+
+std::optional<ltest::wmm::ExecutionGraph::FutexLocation>
+ltest::wmm::ExecutionGraph::FindFutexLocation(void* addr) const {
+  const auto key = reinterpret_cast<uintptr_t>(addr);
+  auto it = locationByAddr.upper_bound(key);
+  if (it == locationByAddr.begin()) return std::nullopt;
+  --it;
+  const size_t offset = key - it->first;
+  const auto& location = it->second;
+  if (location.size == sizeof(int32_t) && offset == 0) {
+    return FutexLocation{location, offset};
+  }
+  // A futex can address either 32-bit half of a single 64-bit atomic.
+  if (location.size == sizeof(int64_t) &&
+      (offset == 0 || offset == sizeof(uint32_t))) {
+    return FutexLocation{location, offset};
+  }
+  return std::nullopt;
+}
+
+std::optional<uint32_t> ltest::wmm::ExecutionGraph::ReadFutexWord(void* addr,
+                                                                int threadId) {
+  const auto word = FindFutexLocation(addr);
+  if (!word) return std::nullopt;
+  const auto& [atomic, offset] = *word;
+  auto& visibility = futexVisibility[{atomic.id, offset}];
+  if (atomic.size == sizeof(int32_t)) {
+    return static_cast<uint32_t>(graph.AddReadEvent<int32_t>(
+        atomic.id, threadId, MemoryOrder::Relaxed, &visibility));
+  }
+  const auto value = graph.AddReadEvent<int64_t>(
+      atomic.id, threadId, MemoryOrder::Relaxed, &visibility);
+  uint32_t result;
+  std::memcpy(&result, reinterpret_cast<const char*>(&value) + offset,
+              sizeof(result));
+  return result;
+}
+
+void ltest::wmm::ExecutionGraph::PublishFutexWord(void* addr, int threadId) {
+  if (const auto word = FindFutexLocation(addr)) {
+    // A later comparison must account for prior writes even if the wake
+    // finds an empty queue. The clock constrains reads of this word only.
+    futexVisibility[{word->atomic.id, word->offset}].UniteWith(
+        graph.ThreadClock(threadId));
+  }
 }
 
 extern "C" void __ltest_begin_storage_lifetime(void* addr, uint64_t size) {

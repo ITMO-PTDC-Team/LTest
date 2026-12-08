@@ -48,6 +48,10 @@ bool IsValidThreadHandle(pthread_t thread) {
   return thread != 0 && thread - 1 <= current_max_thread_id;
 }
 
+bool IsZeroTimeout(const timespec *timeout) {
+  return timeout->tv_sec == 0 && timeout->tv_nsec == 0;
+}
+
 const ThreadName &InitialThreadName() {
   static const ThreadName initial_name = [] {
     ThreadName name{};
@@ -85,32 +89,70 @@ extern int pthread_create(pthread_t *__restrict __newthread,
   current_max_thread_id++;
   *__newthread = ThreadHandle(current_max_thread_id);
   thread_names.emplace(*__newthread, inherited);
+  if (__attr) {
+    int detach_state;
+    const int result = pthread_attr_getdetachstate(__attr, &detach_state);
+    assert(result == 0);
+    if (detach_state == PTHREAD_CREATE_DETACHED) {
+      detached_threads.insert(*__newthread);
+    }
+  }
   {
-    ltest::CoroCtxGuard coro_guard;
+    CoroCtxGuard coro_guard;
     CoroYield();
   }
   return 0;
 }
 
-int pthread_join(pthread_t __th, void **__thread_return) {
-  PTHREAD_MOCK_INIT_ROUTINE(pthread_join, __th, __thread_return)
-  if (!IsValidThreadHandle(__th)) return ESRCH;
-  if (detached_threads.contains(__th)) return EINVAL;
-  const uint64_t index = __th - 1;
-  if (index == static_cast<uint64_t>(this_thread_id)) return EDEADLK;
+static int JoinLogicalThread(pthread_t thread, void **retval,
+                             JoinThreadInfo::Mode mode) {
+  if (!IsValidThreadHandle(thread)) return ESRCH;
+  if (detached_threads.contains(thread)) return EINVAL;
+  const uint64_t index = thread - 1;
+  if (index == static_cast<uint64_t>(this_thread_id)) {
+    return mode == JoinThreadInfo::Mode::Try ? EBUSY : EDEADLK;
+  }
   assert(!thread_info.has_value());
-  thread_info.emplace(JoinThreadInfo(index, __thread_return));
+  int result = 0;
+  thread_info.emplace(JoinThreadInfo{index, retval, mode, &result});
   {
-    ltest::CoroCtxGuard coro_guard;
+    CoroCtxGuard coro_guard;
     CoroYield();
   }
-  return 0;
+  return result;
+}
+
+int pthread_join(pthread_t thread, void **retval) {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_join, thread, retval)
+  return JoinLogicalThread(thread, retval, JoinThreadInfo::Mode::Wait);
+}
+
+int pthread_tryjoin_np(pthread_t thread, void **retval) noexcept {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_tryjoin_np, thread, retval)
+  return JoinLogicalThread(thread, retval, JoinThreadInfo::Mode::Try);
+}
+
+int pthread_timedjoin_np(pthread_t thread, void **retval,
+                         const timespec *timeout) {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_timedjoin_np, thread, retval, timeout)
+  using Mode = JoinThreadInfo::Mode;
+  if (!timeout) return JoinLogicalThread(thread, retval, Mode::Wait);
+  if (timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000) return EINVAL;
+  const auto mode = IsZeroTimeout(timeout) ? Mode::Poll : Mode::Timed;
+  return JoinLogicalThread(thread, retval, mode);
 }
 
 int pthread_detach(pthread_t thread) noexcept {
   PTHREAD_MOCK_INIT_ROUTINE(pthread_detach, thread)
   if (!IsValidThreadHandle(thread)) return ESRCH;
   return detached_threads.insert(thread).second ? 0 : EINVAL;
+}
+
+int pthread_cancel(pthread_t thread) {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_cancel, thread)
+  // Cancellation requires unwinding the logical stack and running its
+  // cleanup handlers. glibc only knows about the native donor thread.
+  return IsValidThreadHandle(thread) ? ENOTSUP : ESRCH;
 }
 
 extern void pthread_exit(void *__retval) __attribute__((__noreturn__)) {
@@ -234,6 +276,12 @@ static decltype(mutexes)::mapped_type &FindMutex(pthread_mutex_t *__mutex,
   }
   return it->second;
 }
+
+static robust_mutex *FindRobustMutex(pthread_mutex_t *mutex) {
+  auto it = robust_mutexes.find(mutex);
+  return it == robust_mutexes.end() ? nullptr : &it->second;
+}
+
 extern int pthread_mutex_init(pthread_mutex_t *__mutex,
                               const pthread_mutexattr_t *__mutexattr) __THROW {
   PTHREAD_MOCK_INIT_ROUTINE(pthread_mutex_init, __mutex, __mutexattr)
@@ -241,6 +289,13 @@ extern int pthread_mutex_init(pthread_mutex_t *__mutex,
   if (__mutexattr != nullptr) {
     const int result = pthread_mutexattr_gettype(__mutexattr, &type);
     assert(result == 0);
+    int robustness;
+    const int robust_result = pthread_mutexattr_getrobust(__mutexattr, &robustness);
+    assert(robust_result == 0);
+    if (robustness == PTHREAD_MUTEX_ROBUST) {
+      robust_mutexes.try_emplace(__mutex, type);
+      return 0;
+    }
   }
   InsertMutex(__mutex, type);
   return 0;
@@ -249,13 +304,24 @@ extern int pthread_mutex_init(pthread_mutex_t *__mutex,
 /* Destroy a mutex.  */
 extern int pthread_mutex_destroy(pthread_mutex_t *__mutex) __THROW {
   PTHREAD_MOCK_INIT_ROUTINE(pthread_mutex_destroy, __mutex)
+  if (const auto *robust = FindRobustMutex(__mutex); robust && robust->IsLocked())
+    return EBUSY;
   mutexes.erase(__mutex);
+  robust_mutexes.erase(__mutex);
   return 0;
+}
+
+int pthread_mutex_consistent(pthread_mutex_t *mutex) noexcept {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_mutex_consistent, mutex)
+  auto *robust = FindRobustMutex(mutex);
+  return robust ? robust->consistent() : EINVAL;
 }
 
 /* Try locking a mutex.  */
 extern int pthread_mutex_trylock(pthread_mutex_t *__mutex) __THROWNL {
   PTHREAD_MOCK_INIT_ROUTINE(pthread_mutex_trylock, __mutex)
+  if (auto *robust = FindRobustMutex(__mutex))
+    return robust->lock(robust_mutex::LockMode::Try);
   auto &it = FindOrInsertMutex(__mutex);
   return std::visit(Overloads{[](auto &a) {
                       bool res = a.try_lock();
@@ -270,6 +336,7 @@ extern int pthread_mutex_trylock(pthread_mutex_t *__mutex) __THROWNL {
 /* Lock a mutex.  */
 extern int pthread_mutex_lock(pthread_mutex_t *__mutex) __THROWNL {
   PTHREAD_MOCK_INIT_ROUTINE(pthread_mutex_lock, __mutex)
+  if (auto *robust = FindRobustMutex(__mutex)) return robust->lock();
   auto &it = FindOrInsertMutex(__mutex);
   return std::visit(Overloads{[](auto &a) {
                       a.lock();
@@ -282,11 +349,14 @@ static bool IsSupportedClock(clockid_t clock) {
   return clock == CLOCK_REALTIME || clock == CLOCK_MONOTONIC;
 }
 
-static bool IsZeroTimeout(const timespec *timeout) {
-  return timeout->tv_sec == 0 && timeout->tv_nsec == 0;
-}
-
 static int MutexTimedLock(pthread_mutex_t *mutex, const timespec *timeout) {
+  if (auto *robust = FindRobustMutex(mutex)) {
+    const int result = robust->lock(robust_mutex::LockMode::Try);
+    if (result != EBUSY) return result;
+    if (timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000) return EINVAL;
+    if (IsZeroTimeout(timeout)) return ETIMEDOUT;
+    return robust->lock(robust_mutex::LockMode::Timed);
+  }
   auto &lock = FindOrInsertMutex(mutex);
   const bool acquired = std::visit([](auto &a) { return a.try_lock(); }, lock);
   if (acquired) return 0;
@@ -313,6 +383,7 @@ extern int pthread_mutex_clocklock(pthread_mutex_t *__restrict mutex,
 /* Unlock a mutex.  */
 extern int pthread_mutex_unlock(pthread_mutex_t *__mutex) __THROWNL {
   PTHREAD_MOCK_INIT_ROUTINE(pthread_mutex_unlock, __mutex)
+  if (auto *robust = FindRobustMutex(__mutex)) return robust->unlock();
   auto &it = FindMutex(__mutex, "unlock called before lock");
   return std::visit(Overloads{[](auto &a) {
                       a.unlock();
@@ -360,31 +431,41 @@ extern int pthread_cond_broadcast(pthread_cond_t *__cond) __THROWNL {
   return 0;
 }
 
-extern int pthread_cond_wait(pthread_cond_t *__restrict __cond,
-                             pthread_mutex_t *__restrict __mutex) {
-  PTHREAD_MOCK_INIT_ROUTINE(pthread_cond_wait, __cond, __mutex)
-  auto &m = FindOrInsertMutex(__mutex);
-  auto &c = InsertCond(__cond);
-  std::visit([&c](auto &mutex) { c.wait(mutex); }, m);
-  return 0;
+static int CondWait(pthread_cond_t *cond, pthread_mutex_t *mutex,
+                    const timespec *timeout = nullptr) {
+  if (timeout && (timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000))
+    return EINVAL;
+  auto &state = InsertCond(cond);
+  const auto wait = [&](auto &lock) {
+    if (timeout)
+      return state.timed_wait(lock, IsZeroTimeout(timeout)) ? 0 : ETIMEDOUT;
+    state.wait(lock);
+    return 0;
+  };
+  if (auto *robust = FindRobustMutex(mutex)) {
+    struct ConditionLock {
+      robust_mutex &mutex;
+      int result = 0;
+      void lock() { result = mutex.lock(); }
+      void unlock() { mutex.unlock(); }
+    } lock{*robust};
+    const int result = wait(lock);
+    return lock.result ? lock.result : result;
+  }
+  return std::visit(wait, FindOrInsertMutex(mutex));
 }
 
-static int CondTimedWait(pthread_cond_t *cond, pthread_mutex_t *mutex,
-                         const timespec *timeout) {
-  if (timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000) return EINVAL;
-  auto &m = FindOrInsertMutex(mutex);
-  auto &c = InsertCond(cond);
-  const bool notified = std::visit(
-      [&](auto &lock) { return c.timed_wait(lock, IsZeroTimeout(timeout)); },
-      m);
-  return notified ? 0 : ETIMEDOUT;
+extern int pthread_cond_wait(pthread_cond_t *__restrict cond,
+                             pthread_mutex_t *__restrict mutex) {
+  PTHREAD_MOCK_INIT_ROUTINE(pthread_cond_wait, cond, mutex)
+  return CondWait(cond, mutex);
 }
 
 extern int pthread_cond_timedwait(pthread_cond_t *__restrict cond,
                                   pthread_mutex_t *__restrict mutex,
                                   const timespec *__restrict timeout) {
   PTHREAD_MOCK_INIT_ROUTINE(pthread_cond_timedwait, cond, mutex, timeout)
-  return CondTimedWait(cond, mutex, timeout);
+  return CondWait(cond, mutex, timeout);
 }
 
 extern int pthread_cond_clockwait(pthread_cond_t *__restrict cond,
@@ -393,7 +474,7 @@ extern int pthread_cond_clockwait(pthread_cond_t *__restrict cond,
                                   const timespec *__restrict timeout) {
   PTHREAD_MOCK_INIT_ROUTINE(pthread_cond_clockwait, cond, mutex, clock, timeout)
   if (!IsSupportedClock(clock)) return EINVAL;
-  return CondTimedWait(cond, mutex, timeout);
+  return CondWait(cond, mutex, timeout);
 }
 
 static decltype(shared_mutexes)::mapped_type &InsertSharedLock(

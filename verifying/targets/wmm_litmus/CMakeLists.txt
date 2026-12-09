@@ -19,7 +19,7 @@ function(add_wmm_external_litmus name)
   list(APPEND WMM_TARGET_LIST ${name})
   set(WMM_TARGET_LIST ${WMM_TARGET_LIST} PARENT_SCOPE)
   add_test(NAME "litmus_${name}"
-    COMMAND ${name} --wmm_enabled --threads 1 --rounds 1)
+    COMMAND ${name} --wmm_enabled --threads 1 --rounds 10000 ${ARGN})
   set_tests_properties("litmus_${name}" PROPERTIES
     LABELS "litmus;wmm"
     ENVIRONMENT_MODIFICATION "LD_PRELOAD=string_prepend:$<TARGET_FILE:preload_with_main>:"
@@ -60,6 +60,7 @@ add_wmm_external_litmus(litmus28_heap_reuse)
 target_link_libraries(litmus28_heap_reuse PRIVATE wmm_storage_reuse)
 add_wmm_external_litmus(litmus29_plain_atomic)
 add_wmm_external_litmus(litmus30_futex_wait)
+add_wmm_external_litmus(litmus31_futex_wake)
 
 add_custom_target(verify-litmus
   DEPENDS

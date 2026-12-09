@@ -824,6 +824,7 @@ struct StrategyScheduler : public Scheduler {
     const bool generate = !replay && strategy.AllowNewTasks();
     std::unordered_set<int> started;
     bool deadlock_detected{false};
+    bool process_exited = false;
     for (;;) {
       if (fixed && report.ordering.size() >= request.ordering.size()) break;
       if (generate && started.size() >= max_tasks)
@@ -906,10 +907,11 @@ struct StrategyScheduler : public Scheduler {
         auto result = next_task->GetRetVal();
         report.events.emplace_back(id, DualHistoryEventKind::OrdinaryResponse,
                                    result);
+        process_exited = session.main_returned && thread_id == 0;
       }
-      if (HasTestFailure()) break;
+      if (HasTestFailure() || process_exited) break;
     }
-    if (fixed) {
+    if (fixed && !process_exited) {
       auto [unfinished, runnable] = GetUnfinishedAndRunnable(strategy);
       deadlock_detected = unfinished && !runnable &&
                           !block_manager.HasTimedWait() &&

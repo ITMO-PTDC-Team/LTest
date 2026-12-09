@@ -15,6 +15,7 @@
 #include <type_traits>
 
 #include "include/coro_ctx_guard.h"
+#include "include/lib.h"
 #include "include/wmm/wmm.h"
 
 namespace ltest {
@@ -160,8 +161,9 @@ void FlushOutput() {
   std::fflush(nullptr);
 }
 
-[[noreturn]] void ExitWorker(int result) {
-  FlushOutput();
+[[noreturn]] void ExitWorker(int result, bool abandon_threads = false) {
+  // Suspended threads can still hold locks on open streams.
+  if (!abandon_threads) FlushOutput();
   // Deliberately skip atexit handlers and static destructors: an attempt may
   // leave suspended target fibers and parked TLS donors. Reclaim that state
   // with the child process instead of running process-wide teardown here.
@@ -205,7 +207,8 @@ AttemptReport ForkAttemptRunner::Run(const AttemptRequest& request,
           std::memcpy(buffer_.mapping, bytes.data(), bytes.size());
           report_size = bytes.size();
         }
-        ExitWorker(report.result);
+        ExitWorker(report.result,
+                   session.main_returned && logical_thread_count != 0);
       } catch (const std::exception& error) {
         ExitWorker(Fail(error.what()).result);
       }

@@ -141,6 +141,7 @@ struct Opts {
   DeadlockPolicy deadlock_policy;
   size_t seed;
   bool expect_failure = false;
+  bool save_report = true;
 };
 
 struct DefaultOptions {
@@ -159,6 +160,7 @@ struct DefaultOptions {
   size_t seed = 0;
   const char *deadlock_policy = GetLiteral(DeadlockPolicy::Fail);
   bool expect_failure = false;
+  bool save_report = true;
 };
 
 void SetOpts(const DefaultOptions &def);

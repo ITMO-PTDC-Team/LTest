@@ -837,7 +837,7 @@ struct StrategyScheduler : public Scheduler {
       auto t = strategy.NextAction(generate);
       if (auto wait = std::get_if<ExpireWait>(&t)) {
         if (!ApplyExpiration(*wait)) return;
-        report.ordering.push_back(*wait);
+        session.RecordScheduleAction(*wait);
         continue;
       }
       if (auto f = std::get_if<StrategyNextScheduleFailure>(&t)) {
@@ -865,7 +865,7 @@ struct StrategyScheduler : public Scheduler {
       const int id = next_task->GetId();
       const bool is_new = !started.contains(id);
       if (fixed && next_task->IsReturned()) {
-        report.ordering.push_back(id);
+        session.RecordScheduleAction(id);
         continue;
       }
       if (is_new) {
@@ -892,7 +892,7 @@ struct StrategyScheduler : public Scheduler {
         report.events.emplace_back(id, DualHistoryEventKind::OrdinaryInvoke);
       }
       next_task->clearWakeupCondition();
-      report.ordering.push_back(id);
+      session.RecordScheduleAction(id);
       next_task->Resume(thread_id);
       {
         const size_t previous_events = report.events.size();
@@ -994,7 +994,7 @@ struct DualStrategyScheduler : public DualScheduler {
       auto t = strategy.NextAction(!replay);
       if (auto wait = std::get_if<ExpireWait>(&t)) {
         if (!ApplyExpiration(*wait)) return;
-        report.ordering.push_back(*wait);
+        session.RecordScheduleAction(*wait);
         continue;
       }
       if (auto f = std::get_if<StrategyNextScheduleFailure>(&t)) {
@@ -1020,7 +1020,7 @@ struct DualStrategyScheduler : public DualScheduler {
       const int id = task->GetId();
       const bool is_new = !started.contains(id);
       if (fixed && task->IsReturned()) {
-        report.ordering.push_back(id);
+        session.RecordScheduleAction(id);
         continue;
       }
       if (is_new) {
@@ -1047,7 +1047,7 @@ struct DualStrategyScheduler : public DualScheduler {
         AppendDualStartEvent(report, task);
       }
       task->clearWakeupCondition();
-      report.ordering.push_back(id);
+      session.RecordScheduleAction(id);
       task->Resume(thread_id);
       {
         const size_t previous_events = report.events.size();

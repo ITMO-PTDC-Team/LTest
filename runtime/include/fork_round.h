@@ -12,7 +12,8 @@ class ForkAttemptRunner {
   ForkAttemptRunner();
 
   AttemptReport Run(const AttemptRequest& request, unsigned c_rand_seed,
-                    bool report_on_success, const std::function<void()>& run);
+                    bool report_on_success, const std::function<void()>& run,
+                    bool save_report = true);
 
  private:
   Buffer buffer_;

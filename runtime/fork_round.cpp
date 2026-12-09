@@ -20,6 +20,11 @@
 
 namespace ltest {
 namespace {
+struct AttemptOutput {
+  size_t report_size = 0;
+  int result = Success;
+};
+
 // Only controller metadata crosses the fork boundary.
 struct Writer {
   std::vector<std::uint8_t> bytes;
@@ -161,30 +166,31 @@ void FlushOutput() {
   std::fflush(nullptr);
 }
 
-[[noreturn]] void ExitWorker(int result, bool abandon_threads = false) {
+[[noreturn]] void ExitWorker(bool abandon_threads = false) {
   // Suspended threads can still hold locks on open streams.
   if (!abandon_threads) FlushOutput();
   // Deliberately skip atexit handlers and static destructors: an attempt may
   // leave suspended target fibers and parked TLS donors. Reclaim that state
   // with the child process instead of running process-wide teardown here.
-  _exit(result);
+  _exit(Success);
 }
 
 }  // namespace
 
-ForkAttemptRunner::ForkAttemptRunner() : buffer_(sizeof(std::size_t)) {
-  std::construct_at(static_cast<std::size_t*>(buffer_.fixed));
+ForkAttemptRunner::ForkAttemptRunner() : buffer_(sizeof(AttemptOutput)) {
+  std::construct_at(static_cast<AttemptOutput*>(buffer_.fixed));
 }
 
 AttemptReport ForkAttemptRunner::Run(const AttemptRequest& request,
                                      unsigned c_rand_seed,
                                      bool report_on_success,
-                                     const std::function<void()>& run) {
+                                     const std::function<void()>& run,
+                                     bool save_report) {
   SchedCtxGuard guard;
   try {
-    // The parent resets the size before fork and reads it after waitpid.
-    auto& report_size = *static_cast<std::size_t*>(buffer_.fixed);
-    report_size = 0;
+    // The parent resets the output before fork and reads it after waitpid.
+    auto& output = *static_cast<AttemptOutput*>(buffer_.fixed);
+    output = {};
     FlushOutput();
 
     const pid_t child = fork();
@@ -195,22 +201,32 @@ AttemptReport ForkAttemptRunner::Run(const AttemptRequest& request,
 
       try {
         AttemptReport report;
-        AttemptSession session{request, report, report_on_success};
+        AttemptSession session{.request = request,
+                               .report = report,
+                               .report_on_success = report_on_success,
+                               .save_report = save_report};
         attempt_session = &session;
         if (wmm::wmm_enabled)
           wmm::ExecutionGraph::GetInstance().Seed(c_rand_seed);
         run();
 
-        if (report_on_success || report.result != Success) {
+        if (report_on_success || (save_report && report.result != Success)) {
           auto bytes = EncodeReport(report);
           buffer_.Reserve(bytes.size());
           std::memcpy(buffer_.mapping, bytes.data(), bytes.size());
-          report_size = bytes.size();
+          output.report_size = bytes.size();
+        } else if (!save_report && IsTargetFailure(report.result) &&
+                   !MeaningfulFailure(report)) {
+          if (report.result == Deadlock)
+            report.result = Success;
+          else
+            report.result = Fail("target failure outside a started operation").result;
         }
-        ExitWorker(report.result,
-                   session.main_returned && logical_thread_count != 0);
+        output.result = report.result;
+        ExitWorker(session.main_returned && logical_thread_count != 0);
       } catch (const std::exception& error) {
-        ExitWorker(Fail(error.what()).result);
+        output.result = Fail(error.what()).result;
+        ExitWorker();
       }
     }
 
@@ -227,8 +243,9 @@ AttemptReport ForkAttemptRunner::Run(const AttemptRequest& request,
       return Fail("child signal=" + std::to_string(WTERMSIG(status)));
     if (!WIFEXITED(status)) return Fail("child did not exit normally");
 
-    const int result = WEXITSTATUS(status);
-    const size_t size = report_size;
+    if (WEXITSTATUS(status) != Success)
+      return Fail("child exited without a verdict");
+    const size_t size = output.report_size;
     AttemptReport report;
     if (size > 0) {
       if (size > buffer_.capacity) {
@@ -241,10 +258,8 @@ AttemptReport ForkAttemptRunner::Run(const AttemptRequest& request,
       }
       report = DecodeReport(
           {static_cast<const std::uint8_t*>(buffer_.mapping), size});
-    } else if (result != Success) {
-      return Fail("child exited without a report");
     }
-    report.result = result;
+    report.result = output.result;
     return report;
   } catch (const std::exception& error) {
     return Fail(error.what());

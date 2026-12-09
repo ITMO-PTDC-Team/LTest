@@ -37,9 +37,11 @@ class Test {
  public:
   int Main(int argc, char *argv[]) {
     const int result = test_main(argc, argv);
-    if (result != 0) {
+    {
       SchedCtxGuard guard;
-      SetTestFailure("target main returned " + std::to_string(result));
+      if (result != 0)
+        SetTestFailure("target main returned " + std::to_string(result));
+      attempt_session->main_returned = true;
     }
     pthread_exit(nullptr);
   }

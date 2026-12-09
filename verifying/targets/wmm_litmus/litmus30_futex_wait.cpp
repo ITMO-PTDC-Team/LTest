@@ -9,7 +9,7 @@
 
 int main() {
   std::uint32_t word = 0;
-  std::atomic_ref(word).store(1, std::memory_order_release);
+  std::atomic_ref(word).store(1, std::memory_order_relaxed);
 
   const long result =
       syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);

@@ -103,6 +103,7 @@ struct AttemptSession {
   const AttemptRequest& request;
   AttemptReport& report;
   bool report_on_success;
+  bool main_returned = false;
 
   [[nodiscard]] const OperationDescription* Source(int id) const {
     for (auto& op : request.operations)

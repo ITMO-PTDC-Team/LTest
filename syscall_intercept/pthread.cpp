@@ -25,16 +25,23 @@ using namespace ltest;
   return ltest_initialized && ltest_coro_ctx;
 }
 
-#define PTHREAD_MOCK_INIT_ROUTINE(name, ...)                        \
-  if (!ShouldUseMock()) {                                           \
-    static auto real_fn =                                           \
-        reinterpret_cast<decltype(&name)>(dlsym(RTLD_NEXT, #name)); \
-    assert(real_fn);                                                \
-    return real_fn(__VA_ARGS__);                                    \
-  }                                                                 \
-  ltest::SchedCtxGuard guard;
-
 namespace {
+
+// The C++ static initialization guard can call an intercepted mutex API.
+#define RESOLVE_NATIVE_PTHREAD(name, native)                               \
+  static constinit pthread_once_t once = PTHREAD_ONCE_INIT;                \
+  static constinit decltype(&name) native = nullptr;                       \
+  pthread_once(&once, [] {                                                 \
+    native = reinterpret_cast<decltype(&name)>(dlsym(RTLD_NEXT, #name));   \
+    assert(native);                                                        \
+  })
+
+#define PTHREAD_MOCK_INIT_ROUTINE(name, ...)                               \
+  if (!ShouldUseMock()) {                                                  \
+    RESOLVE_NATIVE_PTHREAD(name, native);                                  \
+    return native(__VA_ARGS__);                                            \
+  }                                                                        \
+  ltest::SchedCtxGuard guard;
 
 constexpr size_t kThreadNameSize = 16;
 using ThreadName = std::array<char, kThreadNameSize>;
@@ -156,9 +163,6 @@ int pthread_cancel(pthread_t thread) {
 }
 
 extern void pthread_exit(void *__retval) __attribute__((__noreturn__)) {
-  static auto native = reinterpret_cast<decltype(&pthread_exit)>(
-      dlsym(RTLD_NEXT, "pthread_exit"));
-  assert(native);
   if (ShouldUseMock()) {
     {
       SchedCtxGuard guard;
@@ -176,6 +180,7 @@ extern void pthread_exit(void *__retval) __attribute__((__noreturn__)) {
       for (;;) CoroYield();
     }
   }
+  RESOLVE_NATIVE_PTHREAD(pthread_exit, native);
   native(__retval);
   __builtin_unreachable();
 }

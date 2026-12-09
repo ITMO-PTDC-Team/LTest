@@ -95,6 +95,7 @@ struct AttemptReport : AttemptHistory {
 using CandidateRunner =
     std::function<std::optional<AttemptReport>(const AttemptRequest&)>;
 
+bool IsTargetFailure(int result);
 bool MeaningfulFailure(const AttemptReport&);
 void RemoveOperations(AttemptRequest&, const std::unordered_set<int>& removed);
 
@@ -104,6 +105,11 @@ struct AttemptSession {
   AttemptReport& report;
   bool report_on_success;
   bool main_returned = false;
+  bool save_report = true;
+
+  void RecordScheduleAction(ScheduleAction action) {
+    if (save_report) report.ordering.push_back(action);
+  }
 
   [[nodiscard]] const OperationDescription* Source(int id) const {
     for (auto& op : request.operations)

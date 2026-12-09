@@ -17,7 +17,8 @@ struct FireAndForgetOptionsOverride {
             .rounds = 10000,
             .verbose = false,
             .strategy = "pct",
-            .weights = ""};
+            .weights = "",
+            .save_report = false};
   }
 };
 

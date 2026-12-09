@@ -1,10 +1,13 @@
 #include "include/attempt.h"
 
 namespace ltest {
+bool IsTargetFailure(int result) {
+  return result == AssertionFailure || result == NonLinearizable ||
+         result == Deadlock;
+}
+
 bool MeaningfulFailure(const AttemptReport& report) {
-  if (report.result != AssertionFailure && report.result != NonLinearizable &&
-      report.result != Deadlock)
-    return false;
+  if (!IsTargetFailure(report.result)) return false;
 
   std::unordered_set<int> started, finished;
   for (auto& e : report.events) {

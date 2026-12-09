@@ -97,6 +97,9 @@ DEFINE_bool(wmm_enabled, false,
 DEFINE_int32(depth, 0,
              "How many tasks can be executed on one thread(Only for TLA)");
 DEFINE_bool(verbose, false, "Verbosity");
+DEFINE_bool(save_report, true,
+            "Save the attempt report and replay schedule. Replay, minimization, "
+            "and deadlock exploration always save reports.");
 DEFINE_string(strategy, GetLiteral(StrategyType::RR), "Strategy");
 DEFINE_string(weights, "", "comma-separated list of weights for threads");
 DEFINE_string(deadlock_policy, GetLiteral(DeadlockPolicy::Fail),
@@ -127,6 +130,9 @@ int RunStrategyRounds(const Opts& opts, Strategy& strategy,
 
   AttemptRequest generated;
   ForkAttemptRunner runner;
+  const bool save_report = opts.save_report || opts.minimize ||
+                           opts.deadlock_policy == DeadlockPolicy::Explore ||
+                           opts.deadlock_policy == DeadlockPolicy::Rollback;
 
   for (size_t round = 0; round < rounds; ++round) {
     const CustomRound* custom =
@@ -137,12 +143,15 @@ int RunStrategyRounds(const Opts& opts, Strategy& strategy,
     auto execute = [&](const AttemptRequest& request) {
       const bool report_on_success =
           opts.verbose || request.kind != AttemptKind::Generate;
-      return runner.Run(request, c_seed, report_on_success, [&] {
-        // Auxiliary attempts are reported by the parent. Their child-local
-        // typed histories/checkers are discarded when the worker exits.
-        strategy.StartNextRound(custom);
-        run();
-      });
+      return runner.Run(
+          request, c_seed, report_on_success,
+          [&] {
+            // Auxiliary attempts are reported by the parent. Their child-local
+            // typed histories/checkers are discarded when the worker exits.
+            strategy.StartNextRound(custom);
+            run();
+          },
+          save_report || request.kind != AttemptKind::Generate);
     };
 
     auto report = execute(generated);
@@ -257,7 +266,12 @@ int RunStrategyRounds(const Opts& opts, Strategy& strategy,
       }
       std::cerr << "LTest verified target failure: " << report.result << '\n';
       if (!opts.minimize && explore_deadlock) print_history(report);
-      if (opts.expect_failure && MeaningfulFailure(report)) return Success;
+      if (opts.expect_failure) {
+        const bool target_failure = save_report || opts.verbose
+                                        ? MeaningfulFailure(report)
+                                        : IsTargetFailure(report.result);
+        if (target_failure) return Success;
+      }
       return report.result;
     }
 
@@ -276,6 +290,9 @@ void SetOpts(const DefaultOptions& def) {
   FLAGS_rounds = def.rounds;
   FLAGS_depth = def.depth;
   FLAGS_verbose = def.verbose;
+  gflags::SetCommandLineOptionWithMode("save_report",
+                                       def.save_report ? "true" : "false",
+                                       gflags::SET_FLAGS_DEFAULT);
   FLAGS_strategy = def.strategy;
   FLAGS_weights = def.weights;
   FLAGS_exploration_runs = def.exploration_runs;
@@ -304,6 +321,7 @@ Opts ParseOpts() {
   opts.minimization_runs = FLAGS_minimization_runs;
   opts.wmm_enabled = wmm::wmm_enabled = FLAGS_wmm_enabled;
   opts.verbose = FLAGS_verbose;
+  opts.save_report = FLAGS_save_report;
   opts.typ = FromLiteral(std::move(FLAGS_strategy));
   opts.depth = FLAGS_depth;
   std::vector<int> thread_weights;

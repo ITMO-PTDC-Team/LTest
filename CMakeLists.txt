@@ -28,6 +28,7 @@ if(LTEST_BUILD_TESTS)
     enable_testing()
 endif()
 
+include(cmake/BuildSyscallIntercept.cmake)
 add_subdirectory(codegen)
 add_subdirectory(runtime)
 

@@ -8,6 +8,9 @@ set_target_properties(YieldPassExternal PROPERTIES EXPORT_NAME instrumentation)
 install(TARGETS runtime preload_with_main YieldPassExternal
         EXPORT LTestTargets
         LIBRARY DESTINATION "${LTEST_LIBRARY_DIR}" COMPONENT LTest)
+install(DIRECTORY "${syscall_intercept_library_dir}/"
+        DESTINATION "${LTEST_LIBRARY_DIR}" COMPONENT LTest
+        FILES_MATCHING PATTERN "${CMAKE_SHARED_LIBRARY_PREFIX}syscall_intercept${CMAKE_SHARED_LIBRARY_SUFFIX}*")
 install(EXPORT LTestTargets NAMESPACE LTest::
         DESTINATION "${LTEST_CMAKE_DIR}" COMPONENT LTest)
 install(FILES "${CMAKE_CURRENT_LIST_DIR}/LTestConfig.cmake"

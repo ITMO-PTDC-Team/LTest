@@ -8,6 +8,11 @@ Test examples can be found in the verifying directory.
 
 ## Build
 
+Initialize the build dependencies after cloning.
+```sh
+git submodule update --init -- third_party/boost_context third_party/syscall_intercept
+```
+
 It is not recommended to try install all required dependencies locally in your system. Build docker image and run container:
 ```sh
 ./scripts/rund.sh

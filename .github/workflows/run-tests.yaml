@@ -19,16 +19,13 @@ jobs:
     steps:
       - name: Install deps
         run: |
-          apt update && apt install -y git ninja-build valgrind libboost-context1.81-dev libgflags-dev llvm-19-dev pkg-config libcapstone-dev && \
-          git clone --depth=1 https://github.com/Kirillog/syscall_intercept.git && \
-          cmake syscall_intercept -G Ninja -B syscall_intercept/build -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang && \
-          cmake --build syscall_intercept/build --target install
+          apt update && apt install -y git ninja-build valgrind libboost-context1.81-dev libgflags-dev llvm-19-dev pkg-config libcapstone-dev
       - name: Check out repository code
         uses: actions/checkout@v4
-      - name: Initialize Boost.Context
+      - name: Initialize build submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git submodule update --init -- third_party/boost_context
+          git submodule update --init -- third_party/boost_context third_party/syscall_intercept
       - name: Build
         run: |
           cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=RelWithAssert
@@ -47,16 +44,13 @@ jobs:
     steps:
       - name: Install deps
         run: |
-          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev llvm-19-dev && \
-          git clone https://github.com/Kirillog/syscall_intercept.git &&  \
-          cmake syscall_intercept -G Ninja -B syscall_intercept/build -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang && \
-          cmake --build syscall_intercept/build --target install
+          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev llvm-19-dev
       - name: Check out repository code
         uses: actions/checkout@v4
-      - name: Initialize Boost.Context
+      - name: Initialize build submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git submodule update --init -- third_party/boost_context
+          git submodule update --init -- third_party/boost_context third_party/syscall_intercept
       - name: Build
         run: |
           cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=RelWithAssert
@@ -79,16 +73,13 @@ jobs:
             protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev \
             libboost-filesystem1.81-dev libboost-program-options1.81-dev libboost-regex1.81-dev \
             libdouble-conversion-dev libfast-float-dev libevent-dev libssl-dev libfmt-dev \
-            libgoogle-glog-dev zlib1g-dev && \
-          git clone --depth=1 https://github.com/Kirillog/syscall_intercept.git &&  \
-          cmake syscall_intercept -G Ninja -B syscall_intercept/build -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang && \
-          cmake --build syscall_intercept/build --target install
+            libgoogle-glog-dev zlib1g-dev
       - name: Check out repository code
         uses: actions/checkout@v4
-      - name: Initialize Boost.Context
+      - name: Initialize build submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git submodule update --init -- third_party/boost_context
+          git submodule update --init -- third_party/boost_context third_party/syscall_intercept
       - name: Install libcoro
         run: git clone --depth=1 https://github.com/jbaldwin/libcoro.git /tmp/libcoro
       - name: Build libcoro dual tests
@@ -115,16 +106,13 @@ jobs:
                     protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev \
                     libboost-filesystem1.81-dev libboost-program-options1.81-dev libboost-regex1.81-dev \
                     libdouble-conversion-dev libfast-float-dev libevent-dev libssl-dev libfmt-dev \
-                    libgoogle-glog-dev zlib1g-dev && \
-          git clone --depth=1 https://github.com/Kirillog/syscall_intercept.git &&  \
-          cmake syscall_intercept -G Ninja -B syscall_intercept/build -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang && \
-          cmake --build syscall_intercept/build --target install
+                    libgoogle-glog-dev zlib1g-dev
       - name: Check out repository code
         uses: actions/checkout@v4
-      - name: Initialize Boost.Context
+      - name: Initialize build submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git submodule update --init -- third_party/boost_context
+          git submodule update --init -- third_party/boost_context third_party/syscall_intercept
       - name: Build folly ltest dependencies
         run: |
           cmake -G Ninja -B "${LTEST_BUILD_PATH}" -DCMAKE_BUILD_TYPE=Release
@@ -157,16 +145,13 @@ jobs:
     steps:
       - name: Install deps
         run: |
-          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev llvm-19-dev && \
-          git clone https://github.com/Kirillog/syscall_intercept.git &&  \
-          cmake syscall_intercept -G Ninja -B syscall_intercept/build -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang && \
-          cmake --build syscall_intercept/build --target install
+          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev llvm-19-dev
       - name: Check out repository code
         uses: actions/checkout@v4
-      - name: Initialize Boost.Context
+      - name: Initialize build submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git submodule update --init -- third_party/boost_context
+          git submodule update --init -- third_party/boost_context third_party/syscall_intercept
       - name: Build
         run: |
           cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=RelWithAssert
@@ -191,16 +176,13 @@ jobs:
                     protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev \
                     libboost-filesystem1.81-dev libboost-program-options1.81-dev libboost-regex1.81-dev \
                     libdouble-conversion-dev libfast-float-dev libevent-dev libssl-dev libfmt-dev \
-                    libgoogle-glog-dev zlib1g-dev && \
-          git clone --depth=1 https://github.com/Kirillog/syscall_intercept.git &&  \
-          cmake syscall_intercept -G Ninja -B syscall_intercept/build -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang && \
-          cmake --build syscall_intercept/build --target install
+                    libgoogle-glog-dev zlib1g-dev
       - name: Check out repository code
         uses: actions/checkout@v4
-      - name: Initialize Boost.Context
+      - name: Initialize build submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git submodule update --init -- third_party/boost_context
+          git submodule update --init -- third_party/boost_context third_party/syscall_intercept
       - name: Build folly ltest dependencies
         run: |
           cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release

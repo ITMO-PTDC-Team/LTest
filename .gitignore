@@ -7,6 +7,7 @@ venv
 third_party/**
 !third_party/CMakeLists.txt
 !third_party/boost_context/
+!third_party/syscall_intercept
 gidist
 dist
 .idea

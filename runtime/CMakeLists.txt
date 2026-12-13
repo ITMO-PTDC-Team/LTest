@@ -19,13 +19,13 @@ set (SOURCE_FILES
 )
 
 add_library(runtime SHARED ${SOURCE_FILES})
-find_package(Boost 1.81.0 EXACT CONFIG REQUIRED)
+find_package(Boost 1.81.0 CONFIG REQUIRED)
 foreach(component assert config core mp11 pool predef smart_ptr)
     if(NOT TARGET Boost::${component})
         add_library(Boost::${component} ALIAS Boost::headers)
     endif()
 endforeach()
-set(BOOST_SUPERPROJECT_VERSION 1.81.0)
+set(BOOST_SUPERPROJECT_VERSION "${Boost_VERSION}")
 # Embed the private context implementation in the runtime shared library.
 set(BUILD_SHARED_LIBS OFF)
 add_subdirectory(${PROJECT_SOURCE_DIR}/third_party/boost_context

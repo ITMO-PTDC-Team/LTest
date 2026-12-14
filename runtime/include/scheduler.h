@@ -569,16 +569,16 @@ struct BaseStrategyWithThreads : public Strategy, OSSimulator {
     round_schedule.resize(threads.size(), -1);
   }
 
-  // it's a bad workaround, but i really doesn't know how to implement it better
-  bool NewTaskAreEnabled(size_t thread_id) {
-    if constexpr (std::is_same_v<Verifier, OnlyOneTaskPerThreadVerifier>) {
-      bool is_new =
-          threads[thread_id].empty() || threads[thread_id].back()->IsReturned();
-      if (is_new && !threads[thread_id].empty()) {
-        return false;
-      }
-    }
+  // A finished thread cannot start another task in external mode.
+  bool NewTaskAreEnabled(const CoroBase* task) {
+    if constexpr (std::is_same_v<Verifier, OnlyOneTaskPerThreadVerifier>)
+      return !task || !task->IsReturned();
     return true;
+  }
+
+  bool NewTaskAreEnabled(size_t thread_id) {
+    const auto& thread = threads[thread_id];
+    return NewTaskAreEnabled(thread.empty() ? nullptr : thread.back().get());
   }
 
   int new_task_id = 0;

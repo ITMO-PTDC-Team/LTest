@@ -272,12 +272,10 @@ static decltype(mutexes)::mapped_type &FindOrInsertMutex(
   return InsertMutex(__mutex, __mutex->__data.__kind);
 }
 
-static decltype(mutexes)::mapped_type &FindMutex(pthread_mutex_t *__mutex,
-                                                 const std::string &message) {
-  // std::cerr << "inserted" << "\n";
+static decltype(mutexes)::mapped_type &FindMutex(pthread_mutex_t *__mutex) {
   auto it = mutexes.find(__mutex);
   if (it == mutexes.end()) {
-    throw ltest::TestFailure(message);
+    throw ltest::TestFailure("unlock called before lock");
   }
   return it->second;
 }
@@ -389,7 +387,7 @@ extern int pthread_mutex_clocklock(pthread_mutex_t *__restrict mutex,
 extern int pthread_mutex_unlock(pthread_mutex_t *__mutex) __THROWNL {
   PTHREAD_MOCK_INIT_ROUTINE(pthread_mutex_unlock, __mutex)
   if (auto *robust = FindRobustMutex(__mutex)) return robust->unlock();
-  auto &it = FindMutex(__mutex, "unlock called before lock");
+  auto &it = FindMutex(__mutex);
   return std::visit(Overloads{[](auto &a) {
                       a.unlock();
                       return 0;

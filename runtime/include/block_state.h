@@ -17,6 +17,7 @@ struct WaitRegistration {
   std::size_t sequence = 0;
   bool timed_pending = false;
   bool timed_out = false;
+  bool queued = false;
 };
 
 }  // namespace ltest

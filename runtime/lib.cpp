@@ -112,10 +112,6 @@ void CoroBase::clearWakeupCondition() {
   wakeup_condition_ = nullptr;
 }
 
-bool CoroBase::hasWakeupCondition() const {
-  return static_cast<bool>(wakeup_condition_);
-}
-
 bool CoroBase::checkWakeupCondition() const {
   return wakeup_condition_ ? wakeup_condition_() : false;
 }
@@ -131,21 +127,20 @@ CoroBase::~CoroBase() {
   // Suspended coroutines are abandoned when the worker exits; never unwind
   // them to clean up an attempt. Only completed tasks may be destroyed.
   assert(IsReturned() && "Task not returned at destruction");
+  block_manager.CancelWait(wait_);
 }
 
 std::string_view CoroBase::GetName() const { return name; }
 
-bool CoroBase::IsReturned() const { return returned; }
-
 }  // namespace ltest
 
-static void Yield(bool from_instrumentation) {
+static void Yield(bool allow_inline_continuation) {
   if (!ltest::ltest_coro_ctx || ltest::ltest_target_construction) [[unlikely]] {
     return;
   }
   if (ltest::DonorTls::YieldCleanup()) return;
   assert(ltest::this_coro && ltest::sched_ctx);
-  if (from_instrumentation && ltest::inline_continuation_enabled &&
+  if (allow_inline_continuation && ltest::inline_continuation_enabled &&
       ltest::TryContinueCurrentTask(*ltest::this_coro, ltest::this_thread_id))
     return;
   ltest::ltest_coro_ctx = false;
@@ -154,6 +149,8 @@ static void Yield(bool from_instrumentation) {
 }
 
 extern "C" void CoroYield() { Yield(false); }
+
+void ltest::CoroYieldOrContinue() { Yield(true); }
 
 extern "C" void CoroutineStatusChange(char*, bool) { CoroYield(); }
 
@@ -165,6 +162,7 @@ namespace ltest {
 
 void CoroBase::Terminate() {
   returned = true;
+  block_manager.CancelWait(wait_);
   wait_.state = {};
   clearWakeupCondition();
 }

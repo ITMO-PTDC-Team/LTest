@@ -38,7 +38,7 @@ struct mutex {
     block_manager.UnblockAllOn(addr());
     {
       CoroCtxGuard guard;
-      CoroYield();
+      CoroYieldOrContinue();
     }
   }
 
@@ -53,7 +53,7 @@ struct mutex {
     locked = 1;
     {
       CoroCtxGuard guard;
-      CoroYield();
+      CoroYieldOrContinue();
     }
     return true;
   }
@@ -224,7 +224,7 @@ struct condition_variable {
     lock.unlock();
     {
       CoroCtxGuard guard;
-      CoroYield();
+      CoroYieldOrContinue();
     }
     // Reacquiring can block and overwrite the coroutine's last wait outcome.
     const bool notified = !poll && !this_coro->WasTimedOut();

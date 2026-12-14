@@ -45,6 +45,7 @@ class OSSimulator {
   bool UpdateOSState(size_t thread);
 
  protected:
+  bool HasPendingJoins() const { return !join_pairs.empty(); }
   std::vector<StableVector<Task>> threads;
 };
 

@@ -153,6 +153,9 @@ struct Strategy {
     return generate ? Next() : NextSchedule();
   }
 
+  virtual bool SupportsInlineContinuation() const { return false; }
+  virtual bool TryContinueCurrent(CoroBase&, size_t) { return false; }
+
   // Returns { task, its thread id } by task id. (TODO: make it `const` method)
   virtual std::optional<std::tuple<Task&, int>> GetTask(int task_id) = 0;
 
@@ -214,7 +217,7 @@ struct Strategy {
   // than `round_schedule[thread]` or the same index if the task is not finished
   virtual int GetNextTaskInThread(int thread_index) const = 0;
 
-  void ResetWmmGraph(int threads_count);
+  void ResetRoundContext(int threads_count);
 
   // when generated round is explored this vector stores indexes of tasks
   // that will be invoked next in each thread
@@ -226,6 +229,8 @@ struct Strategy {
   bool allow_new_tasks_ = true;
   bool construct_target_on_scheduler_ = false;
 };
+
+bool TryContinueCurrentTask(CoroBase& task, size_t thread_id);
 
 template <typename TargetObj, StrategyTaskVerifier Verifier>
 struct BaseStrategyWithThreads : public Strategy, OSSimulator {
@@ -253,7 +258,7 @@ struct BaseStrategyWithThreads : public Strategy, OSSimulator {
       threads_count = custom_round->threads.size();
     }
     // must be called before instantiating `TargetObj`
-    ResetWmmGraph(this->threads_count);
+    ResetRoundContext(this->threads_count);
     round_schedule.resize(threads_count, -1);
     ConstructTarget();
 
@@ -373,7 +378,7 @@ struct BaseStrategyWithThreads : public Strategy, OSSimulator {
     this->threads.resize(custom_threads_count);
     logical_thread_count = custom_threads_count;
     this->round_schedule.resize(custom_threads_count, -1);
-    ResetWmmGraph(custom_threads_count);
+    ResetRoundContext(custom_threads_count);
     this->ConstructTarget();
 
     size_t builder_index = constructors.size();
@@ -822,6 +827,9 @@ struct StrategyScheduler : public Scheduler {
     const bool replay = request.kind != AttemptKind::Generate;
     const bool fixed = request.kind == AttemptKind::FixedReplay;
     const bool generate = !replay && strategy.AllowNewTasks();
+    const bool inline_continuation =
+        generate && !checker && !session.save_report && !wmm::wmm_enabled &&
+        strategy.SupportsInlineContinuation();
     std::unordered_set<int> started;
     bool deadlock_detected{false};
     bool process_exited = false;
@@ -893,7 +901,10 @@ struct StrategyScheduler : public Scheduler {
       }
       next_task->clearWakeupCondition();
       session.RecordScheduleAction(id);
-      next_task->Resume(thread_id);
+      const bool can_continue =
+          inline_continuation &&
+          (!strategy.AllowNewTasks() || started.size() < max_tasks);
+      next_task->Resume(thread_id, can_continue);
       {
         const size_t previous_events = report.events.size();
         strategy.UpdateSimulatorState(thread_id);

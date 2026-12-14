@@ -225,6 +225,8 @@ bool IsWaitingForIo(const CoroBase* task) {
   return false;
 }
 
+bool HasIoWaiters() { return !io::waiters.empty(); }
+
 bool HasPendingExternalIo() { return !io::ExternalSources().empty(); }
 
 bool WaitForPendingIo(const CoroBase* task) {

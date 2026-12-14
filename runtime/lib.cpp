@@ -10,6 +10,7 @@
 #include "context/donor_tls.h"
 #include "coro_ctx_guard.h"
 #include "logger.h"
+#include "scheduler.h"
 #include "thread_tls.h"
 #include "value_wrapper.h"
 
@@ -26,6 +27,7 @@ bool ltest_initialized = false;
 namespace {
 size_t fiber_stack_size = boost::context::stack_traits::default_size();
 std::atomic<std::uint64_t> g_dual_event_seqno{0};
+bool inline_continuation_enabled = false;
 }  // namespace
 
 void SetFiberStackSize(size_t bytes) { fiber_stack_size = bytes; }
@@ -73,7 +75,8 @@ std::vector<CoroBase::DualEvent> CoroBase::DrainDualEvents() {
   return out;
 }
 
-void CoroBase::Resume(size_t resumed_thread_id) {
+void CoroBase::Resume(size_t resumed_thread_id,
+                      bool allow_inline_continuation) {
   SchedCtxGuard guard;
   this_coro = this->GetPtr();
   this_thread_id = resumed_thread_id;
@@ -85,7 +88,9 @@ void CoroBase::Resume(size_t resumed_thread_id) {
   if (ctx) {
     DebugFiberScope deb(tls.DebugInfo(), ctx, name);
     ctx.set_tls_base(tls.ThreadPointer());
+    inline_continuation_enabled = allow_inline_continuation;
     ctx = std::move(ctx).resume();
+    inline_continuation_enabled = false;
     // pthread_exit leaves a suspended stack. Keep it until _exit without
     // unwinding it after its TLS is retired.
     if (returned && ctx) (void)new boost::context::fiber(std::move(ctx));
@@ -134,21 +139,26 @@ bool CoroBase::IsReturned() const { return returned; }
 
 }  // namespace ltest
 
-extern "C" void CoroYield() {
+static void Yield(bool from_instrumentation) {
   if (!ltest::ltest_coro_ctx || ltest::ltest_target_construction) [[unlikely]] {
     return;
   }
   if (ltest::DonorTls::YieldCleanup()) return;
   assert(ltest::this_coro && ltest::sched_ctx);
+  if (from_instrumentation && ltest::inline_continuation_enabled &&
+      ltest::TryContinueCurrentTask(*ltest::this_coro, ltest::this_thread_id))
+    return;
   ltest::ltest_coro_ctx = false;
   ltest::sched_ctx = std::move(ltest::sched_ctx).resume();
   ltest::ltest_coro_ctx = true;
 }
 
+extern "C" void CoroYield() { Yield(false); }
+
 extern "C" void CoroutineStatusChange(char*, bool) { CoroYield(); }
 
 extern "C" void CoroYieldIfConcurrent() {
-  if (ltest::logical_thread_count != 1) CoroYield();
+  if (ltest::logical_thread_count != 1) Yield(true);
 }
 
 namespace ltest {

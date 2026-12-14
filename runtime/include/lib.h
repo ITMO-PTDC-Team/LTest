@@ -62,7 +62,7 @@ struct CoroBase : public std::enable_shared_from_this<CoroBase> {
   CoroBase& operator=(CoroBase&&) = delete;
 
   // Resume the coroutine to the next yield.
-  void Resume(size_t resumed_thread_id);
+  void Resume(size_t resumed_thread_id, bool allow_inline_continuation = false);
 
   // Check if the coroutine is returned.
   bool IsReturned() const;

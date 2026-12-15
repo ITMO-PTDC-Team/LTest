@@ -23,6 +23,7 @@ class DonorTls {
     if (!debug_registered_) FinishStartup();
   }
   [[nodiscard]] void* ThreadPointer() const;
+  [[nodiscard]] long KernelTid() const { return debug_.donor_tid; }
   DebugThread& DebugInfo() { return debug_; }
   void RequestCleanup();
   bool CleanupRequested() const { return cleanup_requested_; }

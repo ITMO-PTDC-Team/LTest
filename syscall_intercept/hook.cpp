@@ -14,10 +14,12 @@
 #include <cstdlib>
 #include <ctime>
 
+#include "runtime/context/donor_tls.h"
 #include "runtime/include/block_manager.h"
 #include "runtime/include/coro_ctx_guard.h"
 #include "runtime/include/lib.h"
 #include "runtime/include/logger.h"
+#include "runtime/include/thread_tls.h"
 #include "runtime/include/verifying_macro.h"
 #include "runtime/include/wmm_runtime.h"
 #include "runtime/io.h"
@@ -128,6 +130,10 @@ static int hook(long syscall_number, long arg0, long arg1, long arg2, long arg3,
   // to avoid allocation mismatches
   ltest::SchedCtxGuard guard;
   switch (syscall_number) {
+    case SYS_gettid:
+      if (ltest::this_thread_id < 0) return 1;
+      *result = ltest::GetLogicalThreadTls(ltest::this_thread_id).KernelTid();
+      return 0;
     case SYS_sched_yield:
       return ltest_sched_yield(result);
     case SYS_nanosleep:

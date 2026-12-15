@@ -8,9 +8,9 @@ function(ltest_instrument)
     foreach(language C CXX)
         if(CMAKE_${language}_COMPILER_LOADED AND
                 (NOT CMAKE_${language}_COMPILER_ID STREQUAL "Clang" OR
-                 NOT CMAKE_${language}_COMPILER_VERSION MATCHES "^19\\."))
+                 NOT CMAKE_${language}_COMPILER_VERSION MATCHES "^@LTEST_LLVM_VERSION_MAJOR@\\."))
             message(FATAL_ERROR
-                    "LTest instrumentation requires Clang 19; "
+                    "LTest instrumentation requires Clang @LTEST_LLVM_VERSION_MAJOR@; "
                     "configure a separate build with matching C and C++ compilers")
         endif()
     endforeach()

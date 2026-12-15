@@ -13,8 +13,10 @@ install(DIRECTORY "${syscall_intercept_library_dir}/"
         FILES_MATCHING PATTERN "${CMAKE_SHARED_LIBRARY_PREFIX}syscall_intercept${CMAKE_SHARED_LIBRARY_SUFFIX}*")
 install(EXPORT LTestTargets NAMESPACE LTest::
         DESTINATION "${LTEST_CMAKE_DIR}" COMPONENT LTest)
+configure_file("${CMAKE_CURRENT_LIST_DIR}/LTest.cmake"
+               "${PROJECT_BINARY_DIR}/LTest.cmake" @ONLY)
 install(FILES "${CMAKE_CURRENT_LIST_DIR}/LTestConfig.cmake"
-        "${CMAKE_CURRENT_LIST_DIR}/LTest.cmake"
+        "${PROJECT_BINARY_DIR}/LTest.cmake"
         DESTINATION "${LTEST_CMAKE_DIR}" COMPONENT LTest)
 install(FILES "${PROJECT_SOURCE_DIR}/scripts/ltest_gdb.py"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/ltest" COMPONENT LTest)

@@ -12,6 +12,7 @@
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -22,7 +23,11 @@
 #include "llvm/IR/Module.h"
 #include "llvm/Pass.h"
 #include "llvm/Passes/PassBuilder.h"
+#if LLVM_VERSION_MAJOR >= 22
+#include "llvm/Plugins/PassPlugin.h"
+#else
 #include "llvm/Passes/PassPlugin.h"
+#endif
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include "mainreplacerpass.h"
@@ -585,8 +590,21 @@ struct YieldInsertPass final : public PassInfoMixin<YieldInsertPass> {
                                : store->getPointerOperand();
           auto *object = getUnderlyingObject(pointer);
           // A noalias argument alone does not establish thread-private storage.
-          if ((isa<AllocaInst>(object) &&
-               isNonEscapingLocalObject(object, &captured)) ||
+#if LLVM_VERSION_MAJOR >= 22
+          bool private_stack = false;
+          if (isa<AllocaInst>(object)) {
+            auto [entry, inserted] = captured.try_emplace(object, false);
+            if (inserted) {
+              entry->second =
+                  PointerMayBeCaptured(object, /*ReturnCaptures=*/false);
+            }
+            private_stack = !entry->second;
+          }
+#else
+          const bool private_stack =
+              isa<AllocaInst>(object) && isNonEscapingLocalObject(object, &captured);
+#endif
+          if (private_stack ||
               (load && AA.pointsToConstantMemory(MemoryLocation::get(load),
                                                 false))) {
             skipped_accesses.insert(&I);
@@ -613,6 +631,7 @@ struct WmmStoragePass final : public PassInfoMixin<WmmStoragePass> {
     SmallVector<AllocaInst *, 8> stack_slots;
     SmallPtrSet<const Value *, 8> with_lifetime;
     SmallVector<Instruction *, 16> starts;
+    constexpr unsigned lifetime_address_index = LLVM_VERSION_MAJOR >= 22 ? 0 : 1;
 
     for (auto &I : instructions(F)) {
       if (auto *slot = dyn_cast<AllocaInst>(&I);
@@ -620,7 +639,7 @@ struct WmmStoragePass final : public PassInfoMixin<WmmStoragePass> {
         stack_slots.push_back(slot);
       } else if (auto *marker = dyn_cast<IntrinsicInst>(&I);
                  marker && marker->getIntrinsicID() == Intrinsic::lifetime_start) {
-        auto *addr = marker->getArgOperand(1);
+        auto *addr = marker->getArgOperand(lifetime_address_index);
         auto *slot = dyn_cast<AllocaInst>(getUnderlyingObject(addr));
         if (addr->getType() == ptr_ty && slot && !isAllocaPromotable(slot)) {
           with_lifetime.insert(slot);
@@ -639,10 +658,12 @@ struct WmmStoragePass final : public PassInfoMixin<WmmStoragePass> {
       Value *addr = start;
       Value *size = nullptr;
       if (auto *marker = dyn_cast<IntrinsicInst>(start)) {
-        addr = marker->getArgOperand(1);
-        size = marker->getArgOperand(0);
-        if (cast<ConstantInt>(size)->isMinusOne()) {
-          size = nullptr;
+        addr = marker->getArgOperand(lifetime_address_index);
+        if constexpr (lifetime_address_index == 1) {
+          auto *marker_size = cast<ConstantInt>(marker->getArgOperand(0));
+          if (!marker_size->isMinusOne()) {
+            size = marker_size;
+          }
         }
       }
       if (!size) {
@@ -688,7 +709,7 @@ llvmGetPassPluginInfo() {
                 });
 #endif
             PB.registerOptimizerLastEPCallback(
-                [](ModulePassManager &MPM, OptimizationLevel) {
+                [](ModulePassManager &MPM, OptimizationLevel, auto...) {
                   MPM.addPass(YieldInsertPass());
                   MPM.addPass(createModuleToFunctionPassAdaptor(WmmStoragePass()));
                 });

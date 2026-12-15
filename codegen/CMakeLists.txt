@@ -1,5 +1,6 @@
 
 find_package(LLVM REQUIRED CONFIG)
+set(LTEST_LLVM_VERSION_MAJOR "${LLVM_VERSION_MAJOR}" PARENT_SCOPE)
 
 include(AddLLVM)
 add_definitions(${LLVM_DEFINITIONS})

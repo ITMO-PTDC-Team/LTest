@@ -6,7 +6,7 @@
 #include <random>
 #include <utility>
 
-#include "scheduler.h"
+#include "pick_strategy.h"
 
 namespace ltest {
 
@@ -20,12 +20,12 @@ struct PctSharedState : StrategySharedState<PctSharedState> {
 // Although it's impossible to predict the exact number of switches(since it's
 // equivalent to the halt problem), k should be good approximation
 template <typename TargetObj, StrategyTaskVerifier Verifier>
-struct PctStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
+struct PctStrategy : public PickStrategy<TargetObj, Verifier> {
  private:
   MappedStrategyState<PctSharedState> shared_state;
 
  public:
-  using Base = BaseStrategyWithThreads<TargetObj, Verifier>;
+  using Base = PickStrategy<TargetObj, Verifier>;
   using TargetFactory = typename Base::TargetFactory;
 
   PctStrategy(size_t threads_count, std::vector<TaskBuilder> ctrs,
@@ -46,8 +46,15 @@ struct PctStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
       ++this->GetSharedState().completed_rounds;
   }
 
-  bool AvoidLivelock(size_t& index, size_t& prior, bool can_reshuffle = true) {
-    if (runnable_threads.empty()) return true;
+  size_t HighestPriorityThread() const {
+    size_t best = runnable_threads.front();
+    for (size_t i : runnable_threads) {
+      if (priorities[best] <= priorities[i]) best = i;
+    }
+    return best;
+  }
+
+  bool AvoidLivelock(size_t& index, bool can_reshuffle) {
     const bool overdue = std::any_of(
         runnable_threads.begin(), runnable_threads.end(), [&](size_t i) {
           return i != index && missed_selections[i] >= kOverdueAfter;
@@ -72,10 +79,7 @@ struct PctStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
         std::swap(priorities[runnable_threads[remaining - 1]],
                   priorities[runnable_threads[other]]);
       }
-      for (const size_t i : runnable_threads) {
-        if (priorities[index] <= priorities[i]) index = i;
-      }
-      prior = priorities[index];
+      index = HighestPriorityThread();
     }
 
     // Blocked time does not count. Only a selection clears a thread's wait.
@@ -86,69 +90,14 @@ struct PctStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
     return true;
   }
 
-  template <bool on_fiber>
-  std::optional<size_t> FindNextThread() {
-    auto& threads = this->threads;
-    runnable_threads.clear();
-    size_t max = std::numeric_limits<size_t>::min();
-    size_t index_of_max = 0;
-    const bool allow_new_tasks = this->AllowNewTasks();
-    // Have to ignore waiting threads, so can't do it faster than O(n)
-    for (size_t i = 0; i < threads.size(); ++i) {
-      auto& queue = threads[i];
-      auto* task =
-          queue.empty()
-              ? nullptr
-              : (queue.size() == 1 ? queue.front() : queue.back()).get();
-      if (!allow_new_tasks && (!task || task->IsReturned())) continue;
-      if (on_fiber && task && task->hasWakeupCondition()) return std::nullopt;
-      // The inline path already checked for pending I/O.
-      if (task && task->IsBlocked(!on_fiber)) {
-        if (!on_fiber) {
-          debug(stderr, "blocked on %p val %ld\n",
-                reinterpret_cast<void*>(task->GetBlockState().addr),
-                task->GetBlockState().value);
-        }
-        // dual waiting if request finished, but follow up isn't
-        // skip dual tasks that already have finished the request
-        // section(follow-up will be executed in another task, so we can't
-        // resume)
-        continue;
-      }
-      if ((!on_fiber && !this->CanThreadContinue(i)) ||
-          !this->NewTaskAreEnabled(task)) {
-        continue;
-      }
-
-      runnable_threads.push_back(i);
-      if (max <= priorities[i]) {
-        max = priorities[i];
-        index_of_max = i;
-      }
-    }
-
-    if (max == std::numeric_limits<size_t>::min()) [[unlikely]] {
-      return std::nullopt;
-    }
-    return index_of_max;
-  }
-
   std::optional<size_t> PickThread(std::optional<size_t> current) {
     const bool on_fiber = current.has_value();
-    std::optional<size_t> next;
-    if (on_fiber) {
-      next = FindNextThread<true>();
-    } else if (pending_pick) {
-      next = std::exchange(pending_pick, std::nullopt);
-    } else {
-      next = FindNextThread<false>();
-    }
-    if (!next) return std::nullopt;
-
-    size_t index_of_max = *next;
-    size_t max = priorities[index_of_max];
+    if (runnable_threads.empty()) return std::nullopt;
+    size_t index_of_max =
+        pending_pick ? *pending_pick : HighestPriorityThread();
+    pending_pick.reset();
     if ((on_fiber && index_of_max != *current) ||
-        !AvoidLivelock(index_of_max, max, !on_fiber)) {
+        !AvoidLivelock(index_of_max, !on_fiber)) {
       // The scheduler finishes this choice using the same runnable set.
       pending_pick = index_of_max;
       return std::nullopt;
@@ -167,78 +116,25 @@ struct PctStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
     return index_of_max;
   }
 
-  std::optional<size_t> NextThreadId() override {
+  std::optional<size_t> Pick() override {
     while (priorities.size() < this->threads.size()) AddPriority();
+    if (!pending_pick) this->template CollectRunnableThreads<false>();
     return PickThread(std::nullopt);
   }
 
-  bool SupportsInlineContinuation() const override {
-    return std::is_same_v<Verifier, OnlyOneTaskPerThreadVerifier>;
-  }
+  bool SupportsInlineContinuation() const override { return Base::kExternal; }
 
   bool TryContinueCurrent(CoroBase& task, size_t thread_id) override {
-    // The full scheduler handles simulator updates and readiness callbacks.
-    if (task.IsReturned() || HasTestFailure() || thread_info ||
-        this->HasPendingJoins() || HasIoWaiters() ||
-        !block_manager.timed_waiters.empty() ||
-        thread_id >= this->threads.size() ||
-        priorities.size() != this->threads.size())
-      return false;
-
-    const auto& tasks = this->threads[thread_id];
-    return !tasks.empty() && tasks.back().get() == &task &&
+    return this->CanPickOnFiber(task, thread_id) &&
+           priorities.size() == this->threads.size() &&
+           this->template CollectRunnableThreads<true>() &&
            PickThread(thread_id).has_value();
   }
 
-  StrategyNextResult NextSchedule() override {
-    if (auto action = this->GetReplayAction()) return *action;
+  std::optional<size_t> PickSchedule() override {
     while (priorities.size() < this->threads.size()) AddPriority();
-    auto& round_schedule = this->round_schedule;
-    auto& threads = this->threads;
-    runnable_threads.clear();
-    size_t max = std::numeric_limits<size_t>::min();
-    size_t index_of_max = 0;
-    // Have to ignore waiting threads, so can't do it faster than O(n)
-    for (size_t i = 0; i < threads.size(); ++i) {
-      int task_index = this->GetNextTaskInThread(i);
-      // Ignore waiting tasks
-      if (task_index == threads[i].size() || !this->CanThreadContinue(i) ||
-          threads[i][task_index]->IsBlocked()) {
-        // dual waiting if request finished, but follow up isn't
-        // skip dual tasks that already have finished the request
-        // section(follow-up will be executed in another task, so we can't
-        // resume)
-        continue;
-      }
-
-      runnable_threads.push_back(i);
-      if (max <= priorities[i]) {
-        max = priorities[i];
-        index_of_max = i;
-      }
-    }
-
-    AvoidLivelock(index_of_max, max);
-
-    if (max == std::numeric_limits<size_t>::min()) {
-      return DEADLOCK;
-    }
-
-    // Check whether the priority change is required
-    current_schedule_length++;
-    if (attempt_session->request.kind == AttemptKind::Generate)
-      ++this->GetSharedState().total_length;
-    for (size_t i = 0; i < priority_change_points.size(); ++i) {
-      if (current_schedule_length == priority_change_points[i]) {
-        priorities[index_of_max] = current_depth - i - 1;
-      }
-    }
-
-    // Picked thread is `index_of_max`
-    int next_task_index = this->GetNextTaskInThread(index_of_max);
-    round_schedule[index_of_max] = next_task_index;
-    return TaskWithMetaData{threads[index_of_max][next_task_index],
-                            index_of_max};
+    this->CollectScheduledThreads();
+    return PickThread(std::nullopt);
   }
 
   void SetCustomRound(const CustomRound& custom_round) override {
@@ -256,7 +152,6 @@ struct PctStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
   }
 
   void PrepareForDepth(size_t depth, size_t k) {
-    pending_pick.reset();
     pending_reshuffle = false;
     missed_selections.clear();
     // Because we have custom rounds, take the
@@ -299,8 +194,6 @@ struct PctStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
              priorities.end());
     priorities.push_back(priority);
     missed_selections.push_back(0);
-    // Reserve on the scheduler so PickThread cannot allocate on a fiber.
-    runnable_threads.reserve(priorities.capacity());
   }
 
   size_t current_depth = 1;
@@ -308,8 +201,8 @@ struct PctStrategy : public BaseStrategyWithThreads<TargetObj, Verifier> {
   static constexpr size_t kOverdueAfter = 1000;
   static constexpr double kReshuffleProbability = 0.01;
   std::vector<size_t> missed_selections;
-  std::vector<size_t> runnable_threads;
-  std::optional<size_t> pending_pick;
+  using Base::pending_pick;
+  using Base::runnable_threads;
   bool pending_reshuffle = false;
   std::vector<size_t> priorities;
   std::vector<size_t> priority_change_points;

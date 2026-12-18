@@ -32,20 +32,28 @@ struct RoundRobinStrategy : PickStrategy<TargetObj, Verifier> {
   RoundRobinSharedState& GetSharedState() override { return *shared_state; }
 
   std::optional<size_t> Pick() override {
-    auto& threads = this->threads;
-    for (size_t attempt = 0; attempt < threads.size(); ++attempt) {
-      auto cur = (next_task++) % threads.size();
+    const size_t count = this->threads.size();
+    if (count == 0) return std::nullopt;
+    const auto ids = this->LiveThreads();
+    const size_t start = next_task % count;
+    size_t pos = start;
+    if (ids.size() != count)
+      pos = std::ranges::lower_bound(ids, start) - ids.begin();
 
-      const bool is_free = threads[cur].empty() || threads[cur].back()->IsReturned();
-      if (!this->AllowNewTasks() && is_free) continue;
-
-      if ((!threads[cur].empty() && threads[cur].back()->IsBlocked()) ||
-          !this->CanThreadContinue(cur) ||
-          !this->NewTaskAreEnabled(cur)) {
+    for (size_t attempt = 0; attempt < ids.size(); ++attempt) {
+      if (pos == ids.size()) pos = 0;
+      const size_t cur = ids[pos++];
+      auto* task = this->LastTask(cur);
+      if (!this->AllowNewTasks() && (!task || task->IsReturned())) continue;
+      if ((task && task->IsBlocked()) || !this->CanThreadContinue(cur))
         continue;
-      }
+
+      // Count skipped IDs too. Creating a thread changes the next modulus.
+      const size_t skipped = cur >= start ? cur - start : count - start + cur;
+      next_task += skipped + 1;
       return cur;
     }
+    next_task += count;
     return std::nullopt;
   }
 

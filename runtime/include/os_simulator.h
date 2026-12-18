@@ -46,6 +46,9 @@ class OSSimulator {
 
  protected:
   bool HasPendingJoins() const { return !join_pairs.empty(); }
+  bool IsJoining(size_t thread_id) const {
+    return join_pairs.contains(thread_id);
+  }
   std::vector<StableVector<Task>> threads;
 };
 

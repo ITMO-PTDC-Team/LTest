@@ -18,10 +18,7 @@ ExternalProject_Add(syscall_intercept_build
         "-DCMAKE_CXX_COMPILER:FILEPATH=${CMAKE_CXX_COMPILER}"
         -DCMAKE_BUILD_TYPE:STRING=Release
         "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_RELEASE:PATH=${syscall_intercept_library_dir}"
-        -DCMAKE_POLICY_VERSION_MINIMUM:STRING=3.5
         -DBUILD_TESTS:BOOL=OFF
-        -DBUILD_EXAMPLES:BOOL=OFF
-        -DPERFORM_STYLE_CHECKS:BOOL=OFF
     BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR> --config Release --target syscall_intercept_shared
     BUILD_BYPRODUCTS "${syscall_intercept_library}"
     BUILD_ALWAYS ON

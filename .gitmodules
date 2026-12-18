@@ -6,4 +6,4 @@
 	url = https://github.com/Nikkirche/boostorg-context.git
 [submodule "third_party/syscall_intercept"]
 	path = third_party/syscall_intercept
-	url = https://github.com/Kirillog/syscall_intercept.git
+	url = https://github.com/Nikkirche/syscall_intercept.git

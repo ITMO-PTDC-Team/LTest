@@ -25,6 +25,8 @@ extern "C" void CoroutineStatusChange(char* coroutine, bool start);
 
 namespace ltest {
 
+void CoroYieldOrContinue();
+
 struct CoroBase;
 
 extern bool ltest_initialized;
@@ -62,14 +64,16 @@ struct CoroBase : public std::enable_shared_from_this<CoroBase> {
   CoroBase& operator=(CoroBase&&) = delete;
 
   // Resume the coroutine to the next yield.
-  void Resume(size_t resumed_thread_id);
+  void Resume(size_t resumed_thread_id, bool allow_inline_continuation = false);
 
   // Check if the coroutine is returned.
-  bool IsReturned() const;
+  bool IsReturned() const { return returned; }
 
   void setWakeupCondition(std::function<bool()> cond);
   void clearWakeupCondition();
-  bool hasWakeupCondition() const;
+  bool hasWakeupCondition() const {
+    return static_cast<bool>(wakeup_condition_);
+  }
   bool checkWakeupCondition() const;
 
   // Returns task id.
@@ -89,21 +93,15 @@ struct CoroBase : public std::enable_shared_from_this<CoroBase> {
   void Terminate();
 
   void SetBlocked(const BlockState& state, bool timed = false) {
-    assert(!wait_.timed_pending);
-    wait_.state = state;
-    wait_.operation = id;
-    wait_.timed_out = false;
-    wait_.timed_pending = timed;
-    if (timed) ++wait_.sequence;
-    block_manager.BlockOn(wait_);
+    block_manager.BlockOn(wait_, state, id, timed);
   }
 
   bool WasTimedOut() const { return wait_.timed_out; }
 
   BlockState GetBlockState() { return wait_.state; }
 
-  bool IsBlocked() {
-    if (IsWaitingForIo(this)) return true;
+  bool IsBlocked(bool check_io = true) {
+    if (check_io && IsWaitingForIo(this)) return true;
     if (!block_manager.IsBlocked(wait_)) {
       return false;
     }
@@ -141,7 +139,7 @@ struct CoroBase : public std::enable_shared_from_this<CoroBase> {
 
  protected:
   CoroBase() = default;
-  virtual void InitializeContext(std::size_t) {}
+  virtual void StartContext(std::size_t, void*) {}
 
   friend void ::CoroYield();
 
@@ -186,7 +184,7 @@ struct Coro final : public CoroBase {
   }
 
  private:
-  void InitializeContext(std::size_t thread) override {
+  void StartContext(std::size_t thread, void* pointer) override {
     // Do not capture shared_ptr<Coro> in the fiber lambda.
     // Otherwise we create a reference cycle:
     //   Coro -> ctx -> lambda -> shared_ptr<Coro> -> Coro
@@ -195,8 +193,8 @@ struct Coro final : public CoroBase {
     // The fiber only needs non-owning access to the object while it is alive.
     Coro* self = this;
 
-    ctx = boost::context::fiber(
-        std::allocator_arg, MakeFiberStack(thread),
+    ctx = boost::context::fiber::start_with_tls(
+        pointer, MakeFiberStack(thread),
         [self](boost::context::fiber&& ctx) {
           sched_ctx = std::move(ctx);
           {

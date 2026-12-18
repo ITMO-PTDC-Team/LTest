@@ -32,7 +32,7 @@ add_subdirectory(${PROJECT_SOURCE_DIR}/third_party/boost_context
                  ${PROJECT_BINARY_DIR}/third_party/boost_context)
 set_target_properties(boost_context PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Keep private TLS-switching contexts separate from application coroutine code.
-foreach(symbol make_fcontext jump_fcontext ontop_fcontext boost_context_set_tls)
+foreach(symbol make_fcontext jump_fcontext jump_fcontext_with_tls ontop_fcontext boost_context_set_tls)
     target_compile_definitions(boost_context PUBLIC ${symbol}=ltest_${symbol})
 endforeach()
 target_link_libraries(runtime PUBLIC $<BUILD_INTERFACE:Boost::context>

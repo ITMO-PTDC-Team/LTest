@@ -19,18 +19,29 @@ struct BlockManager {
   // Pending finite waiters also stay in address queues for notifications.
   std::deque<WaitRegistration *> timed_waiters;
 
-  void BlockOn(WaitRegistration &wait) {
+  void BlockOn(WaitRegistration &wait, const BlockState &state, int operation,
+               bool timed) noexcept {
     SchedCtxGuard guard;
-    queues[wait.state.addr].push_back(&wait);
-    if (wait.timed_pending) timed_waiters.push_back(&wait);
+    assert(!wait.timed_pending);
+    if (wait.queued) RemoveWait(wait, false);
+    wait.state = state;
+    wait.operation = operation;
+    wait.timed_out = false;
+    queues[state.addr].push_back(&wait);
+    if (timed) {
+      timed_waiters.push_back(&wait);
+      ++wait.sequence;
+    }
+    wait.queued = true;
+    wait.timed_pending = timed;
   }
 
-  bool IsBlocked(const WaitRegistration &wait) {
-    if (queues.empty()) return false;
+  bool IsBlocked(const WaitRegistration &wait) const { return wait.queued; }
+
+  void CancelWait(WaitRegistration &wait) {
+    if (!wait.queued) return;
     SchedCtxGuard guard;
-    auto it = queues.find(wait.state.addr);
-    return it != queues.end() && std::find(it->second.begin(), it->second.end(),
-                                           &wait) != it->second.end();
+    RemoveWait(wait, false);
   }
 
   std::size_t RequeueOn(std::intptr_t source, std::intptr_t destination,
@@ -48,9 +59,9 @@ struct BlockManager {
     auto &to = queues[destination];
     for (std::size_t i = 0; i < moved; ++i) {
       auto *wait = from.front();
+      to.push_back(wait);
       from.pop_front();
       wait->state.addr = destination;
-      to.push_back(wait);
     }
     return woken + moved;
   }
@@ -64,7 +75,7 @@ struct BlockManager {
     for (; wakes < max_wakes && !queue.empty(); ++wakes) {
       auto *wait = queue.front();
       queue.pop_front();
-      CompleteTimedWait(*wait, false);
+      CompleteWait(*wait, false);
     }
     return wakes;
   }
@@ -72,11 +83,7 @@ struct BlockManager {
   bool Expire(WaitRegistration &wait) {
     SchedCtxGuard guard;
     if (!wait.timed_pending) return false;
-    auto &queue = queues.at(wait.state.addr);
-    const auto it = std::find(queue.begin(), queue.end(), &wait);
-    assert(it != queue.end());
-    queue.erase(it);
-    CompleteTimedWait(wait, true);
+    RemoveWait(wait, true);
     return true;
   }
 
@@ -91,13 +98,23 @@ struct BlockManager {
 
   void UnblockAll() {
     SchedCtxGuard guard;
-    while (!timed_waiters.empty())
-      CompleteTimedWait(*timed_waiters.front(), false);
+    while (!timed_waiters.empty()) CompleteWait(*timed_waiters.front(), false);
+    for (const auto &[addr, queue] : queues)
+      for (auto *wait : queue) wait->queued = false;
     queues.clear();
   }
 
  private:
-  void CompleteTimedWait(WaitRegistration &wait, bool timed_out) {
+  void RemoveWait(WaitRegistration &wait, bool timed_out) {
+    auto &queue = queues.at(wait.state.addr);
+    const auto it = std::find(queue.begin(), queue.end(), &wait);
+    assert(it != queue.end());
+    queue.erase(it);
+    CompleteWait(wait, timed_out);
+  }
+
+  void CompleteWait(WaitRegistration &wait, bool timed_out) {
+    wait.queued = false;
     if (!wait.timed_pending) return;
     const auto it =
         std::find(timed_waiters.begin(), timed_waiters.end(), &wait);

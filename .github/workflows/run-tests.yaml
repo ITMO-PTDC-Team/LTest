@@ -19,7 +19,7 @@ jobs:
     steps:
       - name: Install deps
         run: |
-          apt update && apt install -y git ninja-build valgrind libboost-context1.81-dev libgflags-dev llvm-19-dev pkg-config libcapstone-dev
+          apt update && apt install -y git ninja-build valgrind libboost-context1.81-dev libgflags-dev llvm-19-dev pkg-config libzydis-dev
       - name: Check out repository code
         uses: actions/checkout@v4
       - name: Initialize build submodules
@@ -44,7 +44,7 @@ jobs:
     steps:
       - name: Install deps
         run: |
-          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev llvm-19-dev
+          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev protobuf-compiler libboost-context1.81-dev pkg-config libzydis-dev llvm-19-dev
       - name: Check out repository code
         uses: actions/checkout@v4
       - name: Initialize build submodules
@@ -70,7 +70,7 @@ jobs:
       - name: Install deps
         run: |
           apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev llvm-19-dev \
-            protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev \
+            protobuf-compiler libboost-context1.81-dev pkg-config libzydis-dev \
             libboost-filesystem1.81-dev libboost-program-options1.81-dev libboost-regex1.81-dev \
             libdouble-conversion-dev libfast-float-dev libevent-dev libssl-dev libfmt-dev \
             libgoogle-glog-dev zlib1g-dev
@@ -103,7 +103,7 @@ jobs:
       - name: Install deps
         run: |
           apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev llvm-19-dev \
-                    protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev \
+                    protobuf-compiler libboost-context1.81-dev pkg-config libzydis-dev \
                     libboost-filesystem1.81-dev libboost-program-options1.81-dev libboost-regex1.81-dev \
                     libdouble-conversion-dev libfast-float-dev libevent-dev libssl-dev libfmt-dev \
                     libgoogle-glog-dev zlib1g-dev
@@ -145,7 +145,7 @@ jobs:
     steps:
       - name: Install deps
         run: |
-          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev llvm-19-dev
+          apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev protobuf-compiler libboost-context1.81-dev pkg-config libzydis-dev llvm-19-dev
       - name: Check out repository code
         uses: actions/checkout@v4
       - name: Initialize build submodules
@@ -173,7 +173,7 @@ jobs:
       - name: Install deps
         run: |
           apt update && apt install -y git ninja-build valgrind libgoogle-glog-dev libsnappy-dev llvm-19-dev \
-                    protobuf-compiler libboost-context1.81-dev pkg-config libcapstone-dev \
+                    protobuf-compiler libboost-context1.81-dev pkg-config libzydis-dev \
                     libboost-filesystem1.81-dev libboost-program-options1.81-dev libboost-regex1.81-dev \
                     libdouble-conversion-dev libfast-float-dev libevent-dev libssl-dev libfmt-dev \
                     libgoogle-glog-dev zlib1g-dev

@@ -105,6 +105,7 @@ struct AttemptSession {
   AttemptReport& report;
   bool report_on_success;
   bool main_returned = false;
+  bool exit_requested = false;
   bool save_report = true;
 
   void RecordScheduleAction(ScheduleAction action) {

@@ -1,3 +1,4 @@
+#include <dlfcn.h>
 #include <pthread.h>
 
 #include <map>
@@ -33,6 +34,23 @@ std::tuple<int, char **> genMainArgs(size_t thread_num) {
 }  // namespace spec
 
 extern "C" int test_main(int argc, char *argv[]);
+
+extern "C" void exit(int status) noexcept {
+  if (ltest_initialized && ltest_coro_ctx && attempt_session) {
+    // Native exit would destroy sched_ctx while the scheduler is suspended.
+    {
+      SchedCtxGuard guard;
+      if (status != 0)
+        SetTestFailure("target called exit(" + std::to_string(status) + ")");
+      attempt_session->exit_requested = true;
+    }
+    CoroYield();
+    __builtin_unreachable();
+  }
+  auto native = reinterpret_cast<decltype(&exit)>(dlsym(RTLD_NEXT, "exit"));
+  native(status);
+  __builtin_unreachable();
+}
 
 class Test {
  public:

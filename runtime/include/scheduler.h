@@ -905,6 +905,10 @@ struct StrategyScheduler : public Scheduler {
           inline_continuation &&
           (!strategy.AllowNewTasks() || started.size() < max_tasks);
       next_task->Resume(thread_id, can_continue);
+      if (session.exit_requested) {
+        process_exited = true;
+        break;
+      }
       {
         const size_t previous_events = report.events.size();
         strategy.UpdateSimulatorState(thread_id);

@@ -223,7 +223,10 @@ AttemptReport ForkAttemptRunner::Run(const AttemptRequest& request,
             report.result = Fail("target failure outside a started operation").result;
         }
         output.result = report.result;
-        ExitWorker(session.main_returned && logical_thread_count != 0);
+        // An explicit exit leaves the caller suspended as well.
+        ExitWorker(session.exit_requested
+                       ? logical_thread_count > 1
+                       : session.main_returned && logical_thread_count != 0);
       } catch (const std::exception& error) {
         output.result = Fail(error.what()).result;
         ExitWorker();

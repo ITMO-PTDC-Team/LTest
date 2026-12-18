@@ -22,6 +22,7 @@ function(add_wmm_external_litmus name)
     COMMAND ${name} --wmm_enabled --threads 1 --rounds 10000 ${ARGN})
   set_tests_properties("litmus_${name}" PROPERTIES
     LABELS "litmus;wmm"
+    ENVIRONMENT "LD_BIND_NOW=1"
     ENVIRONMENT_MODIFICATION "LD_PRELOAD=string_prepend:$<TARGET_FILE:preload_with_main>:"
   )
 endfunction()

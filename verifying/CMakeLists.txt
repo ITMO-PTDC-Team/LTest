@@ -60,6 +60,7 @@ function(add_integration_test test_name label fail)
     set_tests_properties("${full_name}"
         PROPERTIES
         LABELS "${label}"
+        ENVIRONMENT "LD_BIND_NOW=1"
         ENVIRONMENT_MODIFICATION "LD_PRELOAD=string_append:${CMAKE_BINARY_DIR}/syscall_intercept/libpreload.so"
 )
 endfunction()
@@ -77,6 +78,7 @@ function(add_external_integration_test test_name label fail target)
     set_tests_properties("${full_name}"
             PROPERTIES
             LABELS "${label}"
+            ENVIRONMENT "LD_BIND_NOW=1"
             ENVIRONMENT_MODIFICATION "LD_PRELOAD=string_prepend:$<TARGET_FILE:preload_with_main>:"
     )
 endfunction()

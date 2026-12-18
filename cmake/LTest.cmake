@@ -43,6 +43,7 @@ function(ltest_add_test)
             ${ARG_LTEST_OPTIONS} -- ${ARG_ARGS})
     set_tests_properties("${ARG_NAME}" PROPERTIES
             LABELS ltest
+            ENVIRONMENT "LD_BIND_NOW=1"
             ENVIRONMENT_MODIFICATION
                 "LD_PRELOAD=string_prepend:$<TARGET_FILE:LTest::preload_with_main>:")
 endfunction()

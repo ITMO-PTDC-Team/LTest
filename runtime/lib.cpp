@@ -87,8 +87,7 @@ void CoroBase::Resume(size_t resumed_thread_id,
     void* pointer = tls.ThreadPointer();
     inline_continuation_enabled = allow_inline_continuation;
     if (ctx) {
-      ctx.set_tls_base(pointer);
-      ctx = std::move(ctx).resume();
+      ctx = std::move(ctx).resume_with_tls(pointer);
     } else {
       StartContext(resumed_thread_id, pointer);
     }

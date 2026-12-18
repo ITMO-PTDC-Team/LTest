@@ -6,7 +6,7 @@ RUN apt update && apt install -y git ninja-build valgrind libgflags-dev libstdc+
 RUN mv /usr/lib/gcc/x86_64-linux-gnu/12 /usr/lib/gcc/x86_64-linux-gnu/_12
 
 #FROM ltest AS blocking
-RUN apt install -y pkg-config libcapstone-dev libboost-context-dev
+RUN apt install -y pkg-config libzydis-dev libboost-context-dev
 #FROM blocking AS folly-blocking
 RUN apt install -y libboost-filesystem-dev libboost-program-options-dev libboost-regex-dev \
                     libdouble-conversion-dev libfast-float-dev libevent-dev libssl-dev libfmt-dev \

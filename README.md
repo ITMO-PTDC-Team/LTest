@@ -8,6 +8,8 @@ Test examples can be found in the verifying directory.
 
 ## Build
 
+The syscall interceptor requires Zydis 4 (`libzydis-dev` on Debian).
+
 Initialize the build dependencies after cloning.
 ```sh
 git submodule update --init -- third_party/boost_context third_party/syscall_intercept

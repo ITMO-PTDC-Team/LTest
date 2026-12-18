@@ -74,23 +74,22 @@ void RunWithLogicalThreadTls(std::size_t thread,
   auto& tls = GetLogicalThreadTls(thread);
   void* pointer = tls.ThreadPointer();
   std::exception_ptr failure;
-  boost::context::fiber call(std::allocator_arg, MakeFiberStack(thread),
-                             [&](boost::context::fiber&& scheduler) {
-                               const int previous = this_thread_id;
-                               this_thread_id = thread;
-                               try {
-                                 CoroCtxGuard guard;
-                                 function();
-                               } catch (...) {
-                                 failure = std::current_exception();
-                               }
-                               this_thread_id = previous;
-                               return std::move(scheduler);
-                             });
-  call.set_tls_base(pointer);
+  boost::context::fiber call;
   {
     DebugFiberScope debug(tls.DebugInfo(), call, "target construction");
-    call = std::move(call).resume();
+    call = boost::context::fiber::start_with_tls(
+        pointer, MakeFiberStack(thread), [&](boost::context::fiber&& scheduler) {
+          const int previous = this_thread_id;
+          this_thread_id = thread;
+          try {
+            CoroCtxGuard guard;
+            function();
+          } catch (...) {
+            failure = std::current_exception();
+          }
+          this_thread_id = previous;
+          return std::move(scheduler);
+        });
   }
   if (failure) std::rethrow_exception(failure);
 }

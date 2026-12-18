@@ -82,14 +82,16 @@ void CoroBase::Resume(size_t resumed_thread_id,
   this_thread_id = resumed_thread_id;
   assert(!returned);
   auto& tls = GetLogicalThreadTls(resumed_thread_id);
-  if (!ctx && !tls.CleanupRequested()) {
-    InitializeContext(resumed_thread_id);
-  }
-  if (ctx) {
+  if (ctx || !tls.CleanupRequested()) {
     DebugFiberScope deb(tls.DebugInfo(), ctx, name);
-    ctx.set_tls_base(tls.ThreadPointer());
+    void* pointer = tls.ThreadPointer();
     inline_continuation_enabled = allow_inline_continuation;
-    ctx = std::move(ctx).resume();
+    if (ctx) {
+      ctx.set_tls_base(pointer);
+      ctx = std::move(ctx).resume();
+    } else {
+      StartContext(resumed_thread_id, pointer);
+    }
     inline_continuation_enabled = false;
     // pthread_exit leaves a suspended stack. Keep it until _exit without
     // unwinding it after its TLS is retired.

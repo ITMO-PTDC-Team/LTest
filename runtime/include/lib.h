@@ -139,7 +139,7 @@ struct CoroBase : public std::enable_shared_from_this<CoroBase> {
 
  protected:
   CoroBase() = default;
-  virtual void InitializeContext(std::size_t) {}
+  virtual void StartContext(std::size_t, void*) {}
 
   friend void ::CoroYield();
 
@@ -184,7 +184,7 @@ struct Coro final : public CoroBase {
   }
 
  private:
-  void InitializeContext(std::size_t thread) override {
+  void StartContext(std::size_t thread, void* pointer) override {
     // Do not capture shared_ptr<Coro> in the fiber lambda.
     // Otherwise we create a reference cycle:
     //   Coro -> ctx -> lambda -> shared_ptr<Coro> -> Coro
@@ -193,8 +193,8 @@ struct Coro final : public CoroBase {
     // The fiber only needs non-owning access to the object while it is alive.
     Coro* self = this;
 
-    ctx = boost::context::fiber(
-        std::allocator_arg, MakeFiberStack(thread),
+    ctx = boost::context::fiber::start_with_tls(
+        pointer, MakeFiberStack(thread),
         [self](boost::context::fiber&& ctx) {
           sched_ctx = std::move(ctx);
           {

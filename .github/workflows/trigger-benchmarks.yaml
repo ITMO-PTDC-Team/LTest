@@ -1,0 +1,20 @@
+name: Trigger comparison benchmarks
+
+on:
+  push:
+    branches: ['**']
+
+permissions: {}
+
+jobs:
+  dispatch:
+    if: github.repository == 'ITMO-PTDC-Team/LTest' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Benchmark the pushed revision in ltest-infra
+        env:
+          GH_TOKEN: ${{ secrets.LTEST_INFRA_DISPATCH_TOKEN }}
+        run: |
+          jq -n --arg branch "$GITHUB_REF_NAME" --arg sha "$GITHUB_SHA" \
+            '{event_type: "ltest-push", client_payload: {branch: $branch, sha: $sha}}' |
+            gh api repos/Nikkirche/ltest-infra/dispatches --input -
